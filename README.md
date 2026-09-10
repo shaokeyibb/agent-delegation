@@ -6,9 +6,9 @@
 prove, afterwards, what they actually did.**
 
 Your agent already knows how to write code. What it does not know is how to hand three hours
-of work to `codex` or `cursor-agent`, walk away, and come back able to tell the difference
-between *finished*, *finished but produced nothing*, *died on credentials*, and *lying about
-a test it never ran*. This skill is that knowledge, packaged.
+of work to `codex`, `cursor-agent`, `omp`, `opencode` or `dsh`, walk away, and come back able
+to tell the difference between *finished*, *finished but produced nothing*, *died on
+credentials*, and *lying about a test it never ran*. This skill is that knowledge, packaged.
 
 Install it and your agent gains a working method: isolate the work in a git worktree,
 dispatch a detached CLI worker, watch a four-file sentinel, and refuse to believe any claim
@@ -34,7 +34,7 @@ agent about the work, and it will reach for this one:
 
 > "This refactor will take hours. Farm it out to codex on a worktree and check on it later."
 
-> "The codex run says DONE but I don't see any output. What happened?"
+> "The opencode run says DONE but I don't see any output. What happened?"
 
 > "The reviewer found three real bugs. Have it fix them instead of writing a new brief."
 
@@ -53,19 +53,38 @@ rather than a config one.
 | variable | meaning |
 |---|---|
 | `AGENT_MODEL` | model id for every lane |
-| `AGENT_MODEL_<AGENT>` | per-lane override, e.g. `AGENT_MODEL_CODEX` |
+| `AGENT_MODEL_<AGENT>` | per-lane override, e.g. `AGENT_MODEL_CODEX`, `AGENT_MODEL_DEEPSEEK_HARNESS` |
+| `AGENT_CLI_<AGENT>` | retarget the executable (a different name, or an absolute path) |
+| `AGENT_EFFORT[_<AGENT>]` | reasoning level where the CLI has one (codex effort, omp `--thinking`, opencode `--variant`) |
 | `AGENT_RUNS` | where the sentinel lives (default `<repo>/.agent-runs/<agent>/`) |
 | `AGENT_WATCH_INTERVAL` | poll seconds for the watcher (default 20) |
 
+Hyphens in an agent name become underscores in its variables, and `deepseek-harness` takes
+`<provider>/<model>` because `dsh` routes by provider.
+
 The bundled scripts are plain bash and PowerShell — your agent runs them, but you can too,
-with no agent host at all.
+with no agent host at all. They run on Windows, macOS, and Linux: the bash side holds to
+bash 3.2 (still the system bash on macOS), and the PowerShell side needs no Windows-only
+path or process handling.
 
 ## What your agent learns
 
-**Four CLIs, one interface.** `codex`, `cursor-agent`, `codebuddy`, and `claude` differ in
-ways that fail *silently* if you get them wrong — only one takes the brief on stdin, and the
-other three return instantly with exit code 0 if you pass a large brief as an argument. The
-skill normalises that.
+**Seven CLIs, one interface.** `codex`, `cursor-agent`, `codebuddy`, `claude`, `omp`,
+`opencode`, and `dsh` (DeepSeek Harness) differ in ways that fail *silently* if you get them
+wrong — only one takes the brief on stdin, the rest return instantly with exit code 0 if you
+pass a large brief as an argument, one hangs forever on an inherited stdin, and two of them
+will happily let a "read-only" reviewer write to your tree. The skill normalises all of it,
+and writes down which lane guarantees what.
+
+| `--agent` | CLI | read-only lane | resume |
+|---|---|---|---|
+| `codex` | `codex` | its own sandbox — writes blocked at the OS | yes |
+| `cursor` | `cursor-agent` | `--plan` — planning only, no execution | no |
+| `codebuddy` | `codebuddy` | approvals nobody can grant | yes |
+| `claude` | `claude` | approvals nobody can grant | yes |
+| `omp` | `omp` | `write`, `bash` and `eval` all refused | yes |
+| `opencode` | `opencode` | mutating tools removed and denied (`bash` still runs) | yes |
+| `deepseek-harness` | `dsh` | sandbox `read-only`, approvals fail closed | no |
 
 **A sentinel it can read instead of trusting.** Every run writes `.before` (tree snapshot),
 `.log`, `.out` (the deliverable), and `.exit` — written *last*, so its existence is the
@@ -97,19 +116,27 @@ every guard in this skill is there because the thing it guards against actually 
   nothing goes red.
 - A green static gate and a red test suite coexist happily, if the consumer surface was taken
   by grepping imports.
+- `omp -p` writes files with no permission flag at all, so a reviewer dispatched "without the
+  write flag" is not read-only — and opencode's own `plan` agent asks rather than denies, so
+  `--auto` approves the edits it was supposed to stop.
+- `opencode run` with an inherited stdin never returns, never writes `.exit`, and leaves a
+  zero-byte log: a live process that a monitor cannot distinguish from a dead one.
+- `dsh` reads its model and its permission preset from a settings file that **outranks** the
+  command-line patch meant to override them, so a per-run model has to be written, not passed.
 
 ## What's inside
 
 ```
-SKILL.md              the operational guide your agent reads
+SKILL.md                the operational guide your agent reads
 scripts/
-  dispatch.sh/.ps1    launch a run (preflight + sentinel)
-  relay.sh/.ps1       resume a finished run in its own session
-  watch.sh            one state line per run, across all agents
-  watch-loop.sh       emit only state changes, for a persistent monitor
+  dispatch.sh/.ps1      launch a run (preflight + sentinel)
+  relay.sh/.ps1         resume a finished run in its own session
+  watch.sh/.ps1         one state line per run, across all agents
+  watch-loop.sh/.ps1    emit only state changes, for a persistent monitor
+  _common.ps1           cross-platform helpers for the PowerShell side
 templates/
-  brief.md            implementation brief
-  review.md           read-only review brief
+  brief.md              implementation brief
+  review.md             read-only review brief
 ```
 
 Both shells are first-class: every script ships as `.sh` and `.ps1` with identical behaviour.

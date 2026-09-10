@@ -3,64 +3,83 @@
   Dispatch a coding-agent CLI as a detached background worker on a git worktree.
 
 .DESCRIPTION
-  One entry point for codex / cursor / codebuddy / claude. Each writes the same sentinel
-  quartet, so a run's state is answerable from disk rather than from the agent's account:
-    <runs>\<name>.before  tree snapshot at dispatch (--ignored, so vendored writes show)
-    <runs>\<name>.log     streaming transcript
-    <runs>\<name>.out     the deliverable (final message)
-    <runs>\<name>.exit    written LAST -- its existence IS the completion signal
+  One entry point for codex / cursor / codebuddy / claude / omp / opencode /
+  deepseek-harness. Each writes the same sentinel quartet, so a run's state is
+  answerable from disk rather than from the agent's account:
+    <runs>/<name>.before  tree snapshot at dispatch (--ignored, so vendored writes show)
+    <runs>/<name>.log     streaming transcript
+    <runs>/<name>.out     the deliverable (final message)
+    <runs>/<name>.exit    written LAST -- its existence IS the completion signal
 
   The model is REQUIRED: pass -Model, or set AGENT_MODEL (or AGENT_MODEL_<AGENT>).
   This skill deliberately hard-codes no model id -- ids change, and a stale default
   fails late in a way that looks like a task problem rather than a config one.
+  For deepseek-harness the model is `<provider>/<model>` (dsh routes by provider).
+
+  Runs on PowerShell 7 across Windows, macOS, and Linux: no `\`-shaped path
+  arithmetic, no Windows-only process flags, and the temp directory comes from
+  the runtime rather than from %TEMP%.
 
 .EXAMPLE
-  .\dispatch.ps1 -Agent codex -Name fixfoo -Worktree C:\wt\foo -Brief .\brief.md -Model <id>
-  .\dispatch.ps1 -Agent cursor -Name probe -Worktree C:\wt\bar -Brief .\b.md -ReadOnly
+  ./dispatch.ps1 -Agent codex -Name fixfoo -Worktree /wt/foo -Brief ./brief.md -Model <id>
+  ./dispatch.ps1 -Agent opencode -Name probe -Worktree C:\wt\bar -Brief .\b.md -ReadOnly
 #>
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('codex','cursor','codebuddy','claude')][string]$Agent,
+    [Parameter(Mandatory=$true)][ValidateSet('codex','cursor','codebuddy','claude','omp','opencode','deepseek-harness')][string]$Agent,
     [Parameter(Mandatory=$true)][string]$Name,
     [Parameter(Mandatory=$true)][string]$Worktree,
     [Parameter(Mandatory=$true)][string]$Brief,
     [string]$Model,
-    [string]$Effort = 'medium',
+    [string]$Effort,
     [switch]$ReadOnly
 )
 $ErrorActionPreference = 'Stop'
-$FSLASH = [char]47
+. "$PSScriptRoot/_common.ps1"
 
-$exeFor = @{ codex = 'codex'; cursor = 'cursor-agent'; codebuddy = 'codebuddy'; claude = 'claude' }
+$key = Get-AgentKey $Agent
+$exeFor = @{
+    codex = 'codex'; cursor = 'cursor-agent'; codebuddy = 'codebuddy'; claude = 'claude'
+    omp = 'omp'; opencode = 'opencode'; 'deepseek-harness' = 'dsh'
+}
 $exe = $exeFor[$Agent]
-if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) { throw "$Agent CLI not on PATH: $exe" }
+# AGENT_CLI_<AGENT> retargets the executable (a different name, or an absolute path).
+$cliOverride = [Environment]::GetEnvironmentVariable("AGENT_CLI_$key")
+if ($cliOverride) { $exe = $cliOverride }
+if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) {
+    $hint = if ($Agent -eq 'deepseek-harness') { "  install it with: npm i -g @deepseek-ai/dsh   (or set AGENT_CLI_DEEPSEEK_HARNESS=<path>)" } else { '' }
+    throw "$Agent CLI not on PATH: $exe`n$hint"
+}
 
 if (-not $Model) {
-    $per = [Environment]::GetEnvironmentVariable("AGENT_MODEL_$($Agent.ToUpper())")
+    $per = [Environment]::GetEnvironmentVariable("AGENT_MODEL_$key")
     if ($per) { $Model = $per } elseif ($env:AGENT_MODEL) { $Model = $env:AGENT_MODEL }
 }
-if (-not $Model) { throw "no model: pass -Model, or set AGENT_MODEL_$($Agent.ToUpper()) / AGENT_MODEL" }
+if (-not $Model) { throw "no model: pass -Model, or set AGENT_MODEL_$key / AGENT_MODEL" }
+if (-not $Effort) {
+    $perE = [Environment]::GetEnvironmentVariable("AGENT_EFFORT_$key")
+    if ($perE) { $Effort = $perE } elseif ($env:AGENT_EFFORT) { $Effort = $env:AGENT_EFFORT }
+}
 
 # ---- preflight ---------------------------------------------------------------
 # A half-removed worktree keeps its files but loses its .git pointer, so git walks UP and
 # resolves it to the MAIN repository. Test-Path cannot see this; only git's resolution can.
 if (-not (Test-Path $Worktree)) { throw "worktree does not exist: $Worktree" }
-$wt  = (Resolve-Path $Worktree).Path
-$raw = (& git -C $wt rev-parse --show-toplevel 2>&1)
-$top = ([string]$raw).Replace($FSLASH, '\')
-if ($top.TrimEnd('\') -ine $wt.TrimEnd('\')) {
+$wt  = Get-NormalizedPath (Resolve-Path $Worktree).Path
+$top = Get-NormalizedPath ([string](& git -C $wt rev-parse --show-toplevel 2>&1)).Trim()
+if (-not (Test-SamePath $top $wt)) {
     throw "preflight FAILED: '$wt' resolves to '$top' -- refusing (likely a half-removed worktree)"
 }
 # The check above cannot catch the main repo being passed in: a repo resolves to itself.
-$common = ([string](& git -C $wt rev-parse --path-format=absolute --git-common-dir)).Replace($FSLASH, '\')
+$common = Get-NormalizedPath ([string](& git -C $wt rev-parse --path-format=absolute --git-common-dir)).Trim()
 $main = Split-Path $common -Parent
-if ($wt.TrimEnd('\') -ieq $main.TrimEnd('\')) {
+if (Test-SamePath $wt $main) {
     throw "preflight FAILED: target is the MAIN repository -- refusing. Workers go in worktrees, read-only included."
 }
 if (-not (Test-Path $Brief)) { throw "brief not found: $Brief" }
 $briefPath = (Resolve-Path $Brief).Path
 
 # ---- sentinel ----------------------------------------------------------------
-$runs = if ($env:AGENT_RUNS) { $env:AGENT_RUNS } else { Join-Path $main ".agent-runs\$Agent" }
+$runs = if ($env:AGENT_RUNS) { $env:AGENT_RUNS } else { Join-Path (Join-Path $main '.agent-runs') $Agent }
 New-Item -ItemType Directory -Force -Path $runs | Out-Null
 $log = Join-Path $runs "$Name.log"
 $out = Join-Path $runs "$Name.out"
@@ -71,7 +90,7 @@ foreach ($f in @($log, $out, $before, $exitf)) { if ([IO.File]::Exists($f)) { [I
 # large dependency tree shows a clean status and the snapshot proves nothing.
 & git -C $wt status --porcelain --ignored | Set-Content $before -Encoding UTF8
 
-$tmp = if ($env:AGENT_TMP) { $env:AGENT_TMP } elseif ($env:TEMP) { $env:TEMP } else { $main }
+$tmp = Get-TempDir
 
 # How the brief reaches the agent differs, and getting it wrong fails SILENTLY:
 #   codex  -- stdin, so multi-line quoting never has to survive a shell.
@@ -80,13 +99,59 @@ $tmp = if ($env:AGENT_TMP) { $env:AGENT_TMP } elseif ($env:TEMP) { $env:TEMP } e
 #             as DONE. So they get the PATH only and read the file themselves.
 $pointer = "Read the file $briefPath -- it is your complete brief for this run. Follow every requirement in it. When done, answer in the form its delivery section asks for; your final message IS the deliverable."
 $pointerFile = Join-Path $tmp "agent-prompt-$Name.txt"
-[IO.File]::WriteAllText($pointerFile, $pointer, (New-Object System.Text.UTF8Encoding($false)))
+Write-Utf8File $pointerFile $pointer
+
+# ---- deepseek-harness: per-run settings document ------------------------------
+# dsh takes no --model and no permission flag: both live in the settings document, and
+# the SAVED SELECTION THERE BEATS a --patch overlay (measured). So the run gets its own
+# settings file -- the user's, minus the two blocks we own, plus ours -- and a one-row
+# patch pointing the settings plugin at it. Copying the rest matters: `llm-pi-ai.providers`
+# is where custom provider routes are declared.
+$runPatch = $null
+if ($Agent -eq 'deepseek-harness') {
+    if ($Model -notmatch '/') {
+        throw "deepseek-harness needs -Model <provider>/<model> (e.g. deepseek-official/deepseek-v4-flash); got '$Model'"
+    }
+    $dshProvider = $Model.Substring(0, $Model.IndexOf('/'))
+    $dshModel    = $Model.Substring($Model.IndexOf('/') + 1)
+    $preset = if ($ReadOnly) { 'read-only' } else { 'danger-full-access' }
+    $runSettings = Join-Path $runs "$Name.settings.yaml"
+    $runPatch    = Join-Path $runs "$Name.patch.yml"
+    $dshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HOME '.dsh' }
+    $srcSettings = Join-Path $dshHome 'settings.yaml'
+    $kept = New-Object System.Collections.Generic.List[string]
+    if (Test-Path $srcSettings) {
+        $skip = $false
+        foreach ($line in [IO.File]::ReadAllLines($srcSettings)) {
+            if ($line -match '^[^\s#]') { $skip = ($line -match '^(agent-default-model|permission):') }
+            if (-not $skip) { $kept.Add($line) }
+        }
+    }
+    $kept.Add("agent-default-model:")
+    $kept.Add("  provider: $dshProvider")
+    $kept.Add("  model: $dshModel")
+    $kept.Add("permission:")
+    $kept.Add("  defaultPreset: $preset")
+    Write-Utf8File $runSettings (($kept -join "`n") + "`n")
+    Write-Utf8File $runPatch "- id: settings`n  config:`n    path: $runSettings`n    watch: false`n"
+}
+
+# ---- opencode: per-run read-only agent ----------------------------------------
+# opencode's own `plan` agent sets edits to ASK, and --auto approves anything not
+# explicitly DENIED -- so `--agent plan --auto` is a writing agent. The read-only lane
+# ships its own agent definition with the mutating tools removed AND denied, through
+# OPENCODE_CONFIG_CONTENT, which outranks a project opencode.json in the tree.
+$ocReadonlyAgent = 'agent-delegation-readonly'
+$ocReadonlyConfig = '{"agent":{"' + $ocReadonlyAgent + '":{"description":"read-only reviewer dispatched by agent-delegation","mode":"primary","tools":{"write":false,"edit":false,"patch":false},"permission":{"write":"deny","edit":"deny","patch":"deny"}}}}'
 
 $lines = @("Set-Location '$wt'")
 switch ($Agent) {
     'codex' {
+        $eff = if ($Effort) { $Effort } else { 'medium' }
+        $perm = if ($ReadOnly) { '' } else { "'--dangerously-bypass-approvals-and-sandbox'," }
         $lines += "`$p = Get-Content -Raw '$briefPath'"
-        $lines += "`$p | codex exec -m '$Model' -c model_reasoning_effort='`"$Effort`"' --dangerously-bypass-approvals-and-sandbox -o '$out' - *> '$log'"
+        $lines += "`$a = @('exec','-m','$Model','-c','model_reasoning_effort=`"$eff`"',$perm'-o','$out','-')"
+        $lines += "`$p | & '$exe' @a *> '$log'"
         $lines += "`$code = `$LASTEXITCODE"
     }
     'cursor' {
@@ -94,7 +159,7 @@ switch ($Agent) {
         $mode = if ($ReadOnly) { "@('--plan','--trust')" } else { "@('--force')" }
         $lines += "`$prompt = [IO.File]::ReadAllText('$pointerFile')"
         $lines += "`$a = @('-p','--output-format','text','--model','$Model') + $mode"
-        $lines += "& cursor-agent @a `$prompt *> '$log'"
+        $lines += "`$null | & '$exe' @a `$prompt *> '$log'"
         $lines += "`$code = `$LASTEXITCODE"
     }
     'codebuddy' {
@@ -104,28 +169,78 @@ switch ($Agent) {
         $perm = if ($ReadOnly) { "" } else { "`$a += @('-y','--permission-mode','bypassPermissions'); " }
         $lines += "`$prompt = [IO.File]::ReadAllText('$pointerFile')"
         $lines += "`$a = @('-p','--output-format','text','--model','$Model')"
-        $lines += "$perm& codebuddy @a `$prompt *> '$log'"
+        $lines += "$perm`$null | & '$exe' @a `$prompt *> '$log'"
         $lines += "`$code = `$LASTEXITCODE"
     }
     'claude' {
         $perm = if ($ReadOnly) { "" } else { "`$a += '--dangerously-skip-permissions'; " }
         $lines += "`$prompt = [IO.File]::ReadAllText('$pointerFile')"
         $lines += "`$a = @('-p','--model','$Model')"
-        $lines += "$perm& claude @a `$prompt *> '$log'"
+        $lines += "$perm`$null | & '$exe' @a `$prompt *> '$log'"
+        $lines += "`$code = `$LASTEXITCODE"
+    }
+    'omp' {
+        # Measured: `omp -p` WRITES FILES with no permission flag at all, so omitting one
+        # does not make a read-only lane. always-ask is what does: with no interactive UI
+        # every mutating tool comes back "requires approval but no interactive UI available"
+        # while the read tools keep working, and the run still exits 0.
+        $mode = if ($ReadOnly) { 'always-ask' } else { 'yolo' }
+        $sessionDir = Join-Path $runs "$Name.session"
+        $think = if ($Effort) { "`$a += @('--thinking','$Effort'); " } else { '' }
+        $lines += "New-Item -ItemType Directory -Force -Path '$sessionDir' | Out-Null"
+        $lines += "`$prompt = [IO.File]::ReadAllText('$pointerFile')"
+        $lines += "`$a = @('-p','--model','$Model','--approval-mode','$mode','--session-dir','$sessionDir')"
+        $lines += "$think`$null | & '$exe' @a `$prompt *> '$log'"
+        $lines += "`$code = `$LASTEXITCODE"
+    }
+    'opencode' {
+        # Two flags, two different reasons, and only one of them is about the hang:
+        # --auto because a detached worker has nobody to approve anything, and the closed
+        # stdin (the runner is started with one, and each lane pipes $null) because an OPEN
+        # stdin is what makes `opencode run` sit there forever -- measured: no output, no
+        # .exit, a zero-byte log, while the same command with stdin closed exits in under
+        # two seconds.
+        $variant = if ($Effort) { "`$a += @('--variant','$Effort'); " } else { '' }
+        if ($ReadOnly) {
+            $lines += "`$env:OPENCODE_CONFIG_CONTENT = '$ocReadonlyConfig'"
+            $lane = "@('--agent','$ocReadonlyAgent','--auto')"
+        } else {
+            $lane = "@('--auto')"
+        }
+        $lines += "`$prompt = [IO.File]::ReadAllText('$pointerFile')"
+        $lines += "`$a = @('run','--model','$Model') + $lane"
+        $lines += "$variant`$null | & '$exe' @a `$prompt *> '$log'"
+        $lines += "`$code = `$LASTEXITCODE"
+    }
+    'deepseek-harness' {
+        # stdout is exactly the final answer and stderr is reasoning + `dsh: CODE: message`,
+        # so the streams are split: .out is the deliverable with no tail heuristic, and an
+        # empty .out means the run produced nothing -- which is what the monitor reads.
+        $pm = if ($ReadOnly) { 'read-only' } else { 'danger-full-access' }
+        $lines += "`$env:DSH_PERMISSION_MODE = '$pm'"
+        $lines += "`$prompt = [IO.File]::ReadAllText('$pointerFile')"
+        $lines += "`$a = @('--patch','$runPatch','--profile','headless')"
+        $lines += "`$null | & '$exe' @a `$prompt > '$out' 2> '$log'"
         $lines += "`$code = `$LASTEXITCODE"
     }
 }
-# codex writes .out itself via -o; the others get it from the tail of the transcript.
-if ($Agent -ne 'codex') {
+# codex writes .out itself via -o and dsh writes it as stdout; the others get it from the
+# tail of the transcript.
+if ($Agent -eq 'deepseek-harness') {
+    # A dsh run with no assistant message still prints one empty line, and a one-byte .out
+    # is not "missing" to anything reading it. Normalise it back to empty so the monitor's
+    # MISSING signal keeps meaning what it says.
+    $lines += "if ((Test-Path '$out') -and -not ([IO.File]::ReadAllText('$out').Trim())) { [IO.File]::WriteAllText('$out','') }"
+} elseif ($Agent -ne 'codex') {
     $lines += "if (Test-Path '$log') { Get-Content '$log' -Tail 400 | Set-Content '$out' -Encoding UTF8 }"
 }
 # .exit is written LAST on purpose: its existence is the completion signal.
 $lines += "`"`$code`" | Set-Content '$exitf' -Encoding UTF8"
 
 $runner = Join-Path $tmp "agent-runner-$Agent-$Name.ps1"
-[IO.File]::WriteAllText($runner, ($lines -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
-$proc = Start-Process pwsh -ArgumentList '-NoProfile','-NonInteractive','-File',$runner -WindowStyle Hidden -PassThru
+Write-Utf8File $runner ($lines -join "`n")
+$proc = Start-DetachedRunner $runner
 
 Write-Output "preflight ok: $wt"
 Write-Output "$Name PID=$($proc.Id) agent=$Agent worktree=$(Split-Path $wt -Leaf) model=$Model mode=$(if($ReadOnly){'readonly'}else{'write'})"
-Write-Output "sentinel: $runs\$Name.{log,out,before,exit}"
+Write-Output "sentinel: $runs/$Name.{log,out,before,exit}"

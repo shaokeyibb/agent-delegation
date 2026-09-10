@@ -1,6 +1,6 @@
 ---
 name: agent-delegation
-description: Run any coding-agent CLI (codex, cursor, codebuddy, claude) as a detached background worker on a git worktree — dispatch it, watch the sentinel it writes, relay a finished reviewer into its own fix, and prove what it claims. Use when handing a long task to an agent CLI, when a dispatched run needs watching or has gone quiet, when a review's findings should become the next run, or when a run reports a lock it never proved.
+description: Run any coding-agent CLI (codex, cursor, codebuddy, claude, omp, opencode, deepseek-harness) as a detached background worker on a git worktree — dispatch it, watch the sentinel it writes, relay a finished reviewer into its own fix, and prove what it claims. Use when handing a long task to an agent CLI, when a dispatched run needs watching or has gone quiet, when a review's findings should become the next run, or when a run reports a lock it never proved.
 ---
 
 # Agent Delegation
@@ -10,33 +10,78 @@ It gets its own window, runs for hours after your turn ends, and costs you only 
 you write and the result you read. That makes it the right shape for work measured in
 hours — and the wrong shape for anything you'd rather just do.
 
-This skill covers the **running** of such a worker, across four CLIs behind one entry
-point. Scripts come in both `.sh` and `.ps1`; they behave identically.
+This skill covers the **running** of such a worker, across seven CLIs behind one entry
+point. Scripts come in both `.sh` and `.ps1`; they behave identically, and both run on
+Windows, macOS, and Linux.
 
-## The four lanes
+## The seven lanes
 
-| agent | CLI | write flag | read-only lane | resume |
+| agent | CLI | write lane | read-only lane | resume |
 |---|---|---|---|---|
-| `codex` | `codex exec` | `--dangerously-bypass-approvals-and-sandbox` | omit it | `codex exec resume <sid>` |
+| `codex` | `codex exec` | `--dangerously-bypass-approvals-and-sandbox` | omit it — its own sandbox is read-only | `codex exec resume <sid>` |
 | `cursor` | `cursor-agent` | `--force` | `--plan --trust` | none — dispatch fresh |
-| `codebuddy` | `codebuddy` | `-y` | omit it | `--resume <sid>` |
+| `codebuddy` | `codebuddy` | `-y --permission-mode bypassPermissions` | omit them | `--resume <sid>` |
 | `claude` | `claude` | `--dangerously-skip-permissions` | omit it | `-r <sid>` |
+| `omp` | `omp -p` | `--approval-mode yolo` | `--approval-mode always-ask` | `-r <session file>` |
+| `opencode` | `opencode run` | `--auto` | `--auto` **plus** a deny-only agent | `--session <sid>` |
+| `deepseek-harness` | `dsh --profile headless` | preset `danger-full-access` | preset `read-only` | none — one task per process |
 
 **No model id is hard-coded anywhere in this skill.** Pass `--model`, or set
 `AGENT_MODEL_<AGENT>` / `AGENT_MODEL`. Ids change; a stale default fails late and looks
-like a task problem rather than a config one.
+like a task problem rather than a config one. Hyphens in an agent name become underscores
+in its variables (`AGENT_MODEL_DEEPSEEK_HARNESS`), `AGENT_CLI_<AGENT>` retargets the
+executable, and `deepseek-harness` takes `<provider>/<model>` because dsh routes by
+provider.
 
-Two differences fail **silently** if you get them wrong:
+Four differences fail **silently** if you get them wrong:
 
 **How the brief reaches the agent.** `codex` takes it on stdin, so multi-line quoting
-never has to survive a shell. The other three take argv — and passing a large brief as an
-argv element makes the CLI return immediately with a few-byte log and **exit code 0**,
-which a monitor reports as `DONE`. So they are handed the brief's **path** and read the
-file themselves. The dispatch scripts already do this.
+never has to survive a shell. The others take argv — and passing a large brief as an argv
+element makes the CLI return immediately with a few-byte log and **exit code 0**, which a
+monitor reports as `DONE`. So they are handed the brief's **path** and read the file
+themselves. The dispatch scripts already do this.
 
-**The read-only lane.** `cursor --plan` still demands Workspace Trust, so it needs
-`--trust` (which grants no execution). A **freshly created** worktree has never been
-trusted, and the run exits instantly with an empty deliverable.
+**An open stdin.** Measured: `opencode run` with an inherited stdin sits there **forever**
+— no output, no `.exit`, a zero-byte log, indistinguishable from a dead run. The same
+command with stdin on `/dev/null` exits in under two seconds. (`--auto` happens to mask it
+too, which is how it hides: the write lane looks fine and the read-only lane hangs.) Every
+lane is launched with stdin closed for that reason; do not "simplify" it away.
+
+**What the read-only lane actually blocks.** It is not the same guarantee twice:
+
+| agent | read-only lane blocks | still possible |
+|---|---|---|
+| `codex` | writes, at the OS sandbox | reading, running commands |
+| `cursor` | everything — planning mode, no execution | nothing |
+| `codebuddy`, `claude` | anything needing an approval nobody can give | pre-approved reads |
+| `omp` | `write`, `bash`, and `eval` alike — each refuses with *"requires approval but no interactive UI available"* | reads, greps, globs |
+| `opencode` | the mutating **tools**, removed and denied | **`bash`** — a shell redirect still writes |
+| `deepseek-harness` | writes, at the sandbox; approvals fail closed with no answerer | reading, running commands |
+
+Two of those are worth stating plainly, because the obvious guess is wrong in both:
+`omp -p` **writes files with no permission flag at all**, so omitting one does not make a
+reviewer read-only; and opencode's own `plan` agent sets edits to *ask*, which `--auto`
+then approves — `--agent plan --auto` is a writing agent. The dispatch script ships its own
+deny-only agent definition through `OPENCODE_CONFIG_CONTENT`, which outranks any
+`opencode.json` sitting in the tree.
+
+Because opencode's read-only lane stops at the tool boundary rather than the OS, treat its
+`.before` diff as the real check — see Harvest — not as a formality.
+
+**Permissions and models that live in a settings file, not in a flag.**
+`dsh --profile headless` has no `--model` and no permission flag: both come from its
+settings document, and the **saved selection there beats a `--patch` overlay** — measured,
+by patching `agent-default-model` and watching the run go to the provider the settings
+named anyway. So each dsh run gets its own settings file: the user's, minus the two blocks
+the run owns, plus its own, with a one-row patch pointing the settings plugin at it. The
+rest is copied because that is where custom provider routes are declared; regenerating it
+from scratch would drop them.
+
+`dsh` also splits its streams — stdout is exactly the final answer, stderr is reasoning
+plus `dsh: <CODE>: <message>` — so its `.out` is the deliverable with no tail heuristic.
+A run that produced no answer still prints one blank line, so the dispatch normalises a
+whitespace-only `.out` back to empty; otherwise `result=MISSING` would silently become
+`result=1`.
 
 ## Preflight
 
@@ -80,6 +125,20 @@ not `DEAD`, and only `result=MISSING` distinguishes it. Split the two cases at a
 .out empty  +  log has no 401                =>  it really produced nothing. Read the brief.
 ```
 
+The watcher names the cause when it can read one, in the CLIs' own wording — `cause=AUTH`
+for an invalid key, `cause=LIMIT` for a 429 or an exhausted quota:
+
+```
+DONE deepseek-harness/probe exit=1 result=MISSING cause=AUTH
+DONE opencode/probe        exit=1 result=167     cause=AUTH
+```
+
+**The second line is the one to be careful with.** On every lane whose `.out` is the tail
+of the transcript, a run that failed upstream still leaves a non-empty `.out` — the error
+text, sitting exactly where a deliverable goes. `result=167` is not a result. That is why
+the watcher scans the log on **any** nonzero exit, not only on an empty `.out`, and why a
+nonzero exit is never worth skimming past.
+
 **Do not conclude "transient" from the other runs still going.** Sessions already
 established do not re-authenticate — the token is in the session, and only *new*
 connections refresh. So "the others are fine" is not evidence about credentials at all.
@@ -93,8 +152,22 @@ time and the tree's own state (HEAD, dirty count, branch pointer).
 report a cached directory entry — `0` bytes — for a file being actively written, which
 reads exactly like a dead run.
 
-**Requirements:** the chosen CLI on `PATH`, a git repository, and bash or PowerShell.
-Set `AGENT_RUNS` to relocate the sentinel directory (default `<repo>/.agent-runs/<agent>/`).
+**Requirements:** the chosen CLI on `PATH` (or `AGENT_CLI_<AGENT>` pointing at it), a git
+repository, and bash 3.2+ or PowerShell 7. `AGENT_RUNS` relocates the sentinel directory
+(default `<repo>/.agent-runs/<agent>/`); `AGENT_EFFORT` / `AGENT_EFFORT_<AGENT>` set the
+reasoning level where the CLI has one — codex's `model_reasoning_effort`, omp's
+`--thinking`, opencode's `--variant`. `dsh` has no such flag and ignores it.
+
+**Platform.** Both script sets run everywhere: the bash scripts hold to bash 3.2, because
+that is still the system bash on macOS — the earlier `declare -A` in the watcher loop was
+a bash 4 feature that died on its first line there. The PowerShell scripts do no
+`\`-shaped path arithmetic (git speaks forward slashes on every platform), take the temp
+directory from the runtime rather than `%TEMP%`, and fall back to `powershell` where
+`pwsh` is absent. The bash watcher loop calls `bash scripts/watch.sh` rather than executing
+it directly, so a checkout that lost the execute bit still works — that one was live: the
+scripts were committed mode 644, which made the direct call "permission denied", and the
+loop reported nothing at all while looking perfectly healthy. The bit is set now; the
+indirection stays, because the next checkout is not obliged to keep it.
 
 ## Wiring it into an agent host
 
@@ -105,6 +178,8 @@ Claude Code:
 Monitor({command: "bash <skill>/scripts/watch-loop.sh", persistent: true,
          timeout_ms: 3600000, description: "agent runs finishing or dying"})
 ```
+
+On Windows, or any host without bash: `pwsh -NoProfile -File <skill>/scripts/watch-loop.ps1`.
 
 One watcher covers every run, including ones dispatched later. Per-run watchers multiply
 notifications for nothing and risk a flood cut-off.
@@ -179,8 +254,21 @@ minutes, is the signal that no gate ran. The only reliable check is running it y
 
 When a read-only reviewer finishes and its findings *are* the follow-up work, resume that
 same session rather than briefing a fresh one — it already holds the whole branch in
-context. `scripts/relay.sh` (or `.ps1`) extracts the session id from the previous `.log`
-and continues it. `cursor` has no resume lane here; dispatch fresh and restate the context.
+context. `scripts/relay.sh` (or `.ps1`) finds the previous session and continues it.
+
+Where that session lives differs, and only one of the three shapes is a log scrape:
+
+- **`codex`, `codebuddy`, `claude`** — the id is in the previous `.log`.
+- **`omp`** — the dispatch gave the run its own `--session-dir`, so the session is a *path*
+  and `-r <path>` takes it directly. Nothing is scraped, so nothing can be misread.
+- **`opencode`** — its own session index answers, listed **from the worktree** (opencode
+  scopes that index by the invoking directory's project, so asking from anywhere else can
+  miss the run entirely) and filtered to sessions created no earlier than the previous
+  run's dispatch.
+
+`cursor` and `deepseek-harness` have no resume lane and say so rather than degrading —
+dsh's headless profile is one task per process by construction. Dispatch fresh and restate
+the context.
 
 **The one invariant: whoever changed the code is never the one who signs off on it.**
 Relaying a reviewer into a fix is sound — its review was written and harvested before it
