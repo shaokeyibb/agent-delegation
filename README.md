@@ -55,12 +55,13 @@ rather than a config one.
 | `AGENT_MODEL` | model id for every lane |
 | `AGENT_MODEL_<AGENT>` | per-lane override, e.g. `AGENT_MODEL_CODEX`, `AGENT_MODEL_DEEPSEEK_HARNESS` |
 | `AGENT_CLI_<AGENT>` | retarget the executable (a different name, or an absolute path) |
-| `AGENT_EFFORT[_<AGENT>]` | reasoning level where the CLI has one (codex effort, omp `--thinking`, opencode `--variant`) |
+| `AGENT_EFFORT[_<AGENT>]` | reasoning level where the CLI has one (codex effort, omp `--thinking`, opencode `--variant`, grok `--reasoning-effort`) |
 | `AGENT_RUNS` | where the sentinel lives (default `<repo>/.agent-runs/<agent>/`) |
 | `AGENT_WATCH_INTERVAL` | poll seconds for the watcher (default 20) |
 
 Hyphens in an agent name become underscores in its variables, and `deepseek-harness` takes
-`<provider>/<model>` because `dsh` routes by provider.
+`<provider>/<model>` because `dsh` routes by provider. `grok` installs into `~/.grok/bin/`
+rather than a PATH directory, so point `AGENT_CLI_GROK` at it.
 
 The bundled scripts are plain bash and PowerShell — your agent runs them, but you can too,
 with no agent host at all. They run on Windows, macOS, and Linux: the bash side holds to
@@ -69,22 +70,25 @@ path or process handling.
 
 ## What your agent learns
 
-**Seven CLIs, one interface.** `codex`, `cursor-agent`, `codebuddy`, `claude`, `omp`,
-`opencode`, and `dsh` (DeepSeek Harness) differ in ways that fail *silently* if you get them
-wrong — only one takes the brief on stdin, the rest return instantly with exit code 0 if you
-pass a large brief as an argument, one hangs forever on an inherited stdin, and two of them
-will happily let a "read-only" reviewer write to your tree. The skill normalises all of it,
-and writes down which lane guarantees what.
+**Nine CLIs, one interface.** `codex`, `cursor-agent`, `codebuddy`, `claude`, `omp`,
+`opencode`, `dsh` (DeepSeek Harness), `grok`, and `agy` (Antigravity, over ACP) differ in ways that fail *silently* if you
+get them wrong — only two take the brief off stdin or a file, the rest return instantly with
+exit code 0 if you pass a large brief as an argument, one hangs forever on an inherited
+stdin, two of them will happily let a "read-only" reviewer write to your tree, and on one a
+zero-byte log is the shape of *success* rather than of a dead run. The skill normalises all
+of it, and writes down which lane guarantees what.
 
 | `--agent` | CLI | read-only lane | resume |
 |---|---|---|---|
 | `codex` | `codex` | its own sandbox — writes blocked at the OS | yes |
-| `cursor` | `cursor-agent` | `--plan` — planning only, no execution | no |
+| `cursor` | `cursor-agent` | `--plan` — planning only, no execution | yes, chat found by worktree path |
 | `codebuddy` | `codebuddy` | approvals nobody can grant | yes |
 | `claude` | `claude` | approvals nobody can grant | yes |
 | `omp` | `omp` | `write`, `bash` and `eval` all refused | yes |
 | `opencode` | `opencode` | mutating tools removed and denied (`bash` still runs) | yes |
 | `deepseek-harness` | `dsh` | sandbox `read-only`, approvals fail closed | no |
+| `grok` | `grok` | `plan` — write tool *and* shell fallback both refused | yes, id minted at dispatch |
+| `agy` | `agy acp` (ACP client) | only read / search / think / fetch tool calls approved | yes, `session/load` |
 
 **A sentinel it can read instead of trusting.** Every run writes `.before` (tree snapshot),
 `.log`, `.out` (the deliverable), and `.exit` — written *last*, so its existence is the

@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   One entry point for codex / cursor / codebuddy / claude / omp / opencode /
-  deepseek-harness. Each writes the same sentinel quartet, so a run's state is
+  deepseek-harness / grok. Each writes the same sentinel quartet, so a run's state is
   answerable from disk rather than from the agent's account:
     <runs>/<name>.before  tree snapshot at dispatch (--ignored, so vendored writes show)
     <runs>/<name>.log     streaming transcript
@@ -15,6 +15,9 @@
   This skill deliberately hard-codes no model id -- ids change, and a stale default
   fails late in a way that looks like a task problem rather than a config one.
   For deepseek-harness the model is `<provider>/<model>` (dsh routes by provider).
+  grok additionally writes <runs>/<name>.session-id: its session UUID is MINTED at
+  dispatch rather than scraped afterwards, which is also the only thing that can work
+  there -- a grok run that succeeds leaves an empty .log.
 
   Runs on PowerShell 7 across Windows, macOS, and Linux: no `\`-shaped path
   arithmetic, no Windows-only process flags, and the temp directory comes from
@@ -25,7 +28,7 @@
   ./dispatch.ps1 -Agent opencode -Name probe -Worktree C:\wt\bar -Brief .\b.md -ReadOnly
 #>
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('codex','cursor','codebuddy','claude','omp','opencode','deepseek-harness')][string]$Agent,
+    [Parameter(Mandatory=$true)][ValidateSet('codex','cursor','codebuddy','claude','omp','opencode','deepseek-harness','grok','agy')][string]$Agent,
     [Parameter(Mandatory=$true)][string]$Name,
     [Parameter(Mandatory=$true)][string]$Worktree,
     [Parameter(Mandatory=$true)][string]$Brief,
@@ -39,14 +42,19 @@ $ErrorActionPreference = 'Stop'
 $key = Get-AgentKey $Agent
 $exeFor = @{
     codex = 'codex'; cursor = 'cursor-agent'; codebuddy = 'codebuddy'; claude = 'claude'
-    omp = 'omp'; opencode = 'opencode'; 'deepseek-harness' = 'dsh'
+    omp = 'omp'; opencode = 'opencode'; 'deepseek-harness' = 'dsh'; grok = 'grok'; agy = 'agy'
 }
 $exe = $exeFor[$Agent]
 # AGENT_CLI_<AGENT> retargets the executable (a different name, or an absolute path).
 $cliOverride = [Environment]::GetEnvironmentVariable("AGENT_CLI_$key")
 if ($cliOverride) { $exe = $cliOverride }
 if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) {
-    $hint = if ($Agent -eq 'deepseek-harness') { "  install it with: npm i -g @deepseek-ai/dsh   (or set AGENT_CLI_DEEPSEEK_HARNESS=<path>)" } else { '' }
+    # grok installs into its own home rather than a PATH directory, so a working install
+    # is routinely invisible to Get-Command -- name the usual location instead of implying
+    # it is missing.
+    $hint = if ($Agent -eq 'deepseek-harness') { "  install it with: npm i -g @deepseek-ai/dsh   (or set AGENT_CLI_DEEPSEEK_HARNESS=<path>)" }
+            elseif ($Agent -eq 'grok') { "  grok installs to ~/.grok/bin/grok -- set AGENT_CLI_GROK=<that path>, or put the directory on PATH" }
+            else { '' }
     throw "$Agent CLI not on PATH: $exe`n$hint"
 }
 
@@ -85,6 +93,8 @@ $log = Join-Path $runs "$Name.log"
 $out = Join-Path $runs "$Name.out"
 $before = Join-Path $runs "$Name.before"
 $exitf = Join-Path $runs "$Name.exit"
+# grok only: the relay reads its session address from here instead of scraping a log.
+$sidFile = Join-Path $runs "$Name.session-id"
 foreach ($f in @($log, $out, $before, $exitf)) { if ([IO.File]::Exists($f)) { [IO.File]::Delete($f) } }
 # --ignored is required: plain --porcelain hides ignored paths, so a run that wrote a
 # large dependency tree shows a clean status and the snapshot proves nothing.
@@ -135,6 +145,15 @@ if ($Agent -eq 'deepseek-harness') {
     Write-Utf8File $runSettings (($kept -join "`n") + "`n")
     Write-Utf8File $runPatch "- id: settings`n  config:`n    path: $runSettings`n    watch: false`n"
 }
+
+# ---- grok: mint the session id at dispatch ------------------------------------
+# Every other lane learns its session id afterwards by scraping the transcript. grok takes
+# one up front (-s <UUID>, for a NEW conversation only), so it is minted here and written
+# beside the sentinel: the relay then reads an exact address from a file and cannot
+# mis-read a pattern or degrade into a fresh session. It is also the only workable option
+# here -- a grok run that SUCCEEDS leaves an empty .log, so there is nothing to scrape.
+$grokSid = $null
+if ($Agent -eq 'grok') { $grokSid = [guid]::NewGuid().ToString() }
 
 # ---- opencode: per-run read-only agent ----------------------------------------
 # opencode's own `plan` agent sets edits to ASK, and --auto approves anything not
@@ -212,6 +231,41 @@ switch ($Agent) {
         $lines += "$variant`$null | & '$exe' @a `$prompt *> '$log'"
         $lines += "`$code = `$LASTEXITCODE"
     }
+    'grok' {
+        # --prompt-file reads the brief off disk, so the argv-size trap that ends a run
+        # instantly with a few-byte log and exit 0 does not apply here.
+        #
+        # Read-only lane = --permission-mode plan, the strongest of the eight. Measured:
+        # the write tool is refused, the model then TRIES THE SHELL to create the file
+        # anyway, and that is refused too -- the file did not appear. Read-only commands
+        # still run (`git log -1 --format=%s` returned the real subject), so a reviewer can
+        # still inspect and query. Contrast opencode, whose read-only lane stops at the
+        # tool boundary and leaves bash able to write through a redirect.
+        #
+        # Streams split like dsh's: stdout is exactly the final answer, stderr carries
+        # errors only. So .out is the deliverable with no tail heuristic -- and a 0-byte
+        # .log is the NORMAL shape of a healthy run, so log growth cannot judge liveness.
+        $perm = if ($ReadOnly) { 'plan' } else { 'bypassPermissions' }
+        # high, not medium: this lane is reserved for work that earns an expensive model.
+        # Valid levels are xhigh, high, medium, low, and the CLI rejects anything else
+        # (exit 1) instead of silently falling back, so a typo fails at dispatch.
+        $eff = if ($Effort) { $Effort } else { 'high' }
+        $lines += "[IO.File]::WriteAllText('$sidFile','$grokSid')"
+        $lines += "`$a = @('-m','$Model','--reasoning-effort','$eff','--permission-mode','$perm','-s','$grokSid','--prompt-file','$briefPath','--output-format','plain')"
+        $lines += "`$null | & '$exe' @a > '$out' 2> '$log'"
+        $lines += "`$code = `$LASTEXITCODE"
+    }
+    'agy' {
+        # ACP, not print mode -- see dispatch.sh for the full reasoning. acp_client.py drives
+        # one turn of `agy acp`, writes the session id, the JSONL transcript (stdout) and .out.
+        if (-not (Get-Command python3 -ErrorAction SilentlyContinue) -and -not (Get-Command python -ErrorAction SilentlyContinue)) { throw "agy lane needs python on PATH (it runs scripts/acp_client.py)" }
+        $py = if (Get-Command python3 -ErrorAction SilentlyContinue) { 'python3' } else { 'python' }
+        $agentCmd = if ($ReadOnly) { "$exe acp" } else { "$exe acp --dangerously-skip-permissions" }
+        $ro = if ($ReadOnly) { ",'--read-only'" } else { '' }
+        $lines += "`$a = @('$PSScriptRoot/acp_client.py','--agent-cmd','$agentCmd','--cwd','$wt','--brief','$briefPath','--model','$Model','--out','$out','--session-id-file','$sidFile'$ro)"
+        $lines += "`$null | & '$py' @a *> '$log'"
+        $lines += "`$code = `$LASTEXITCODE"
+    }
     'deepseek-harness' {
         # stdout is exactly the final answer and stderr is reasoning + `dsh: CODE: message`,
         # so the streams are split: .out is the deliverable with no tail heuristic, and an
@@ -226,10 +280,11 @@ switch ($Agent) {
 }
 # codex writes .out itself via -o and dsh writes it as stdout; the others get it from the
 # tail of the transcript.
-if ($Agent -eq 'deepseek-harness') {
+if ($Agent -in @('deepseek-harness','grok','agy')) {
     # A dsh run with no assistant message still prints one empty line, and a one-byte .out
     # is not "missing" to anything reading it. Normalise it back to empty so the monitor's
-    # MISSING signal keeps meaning what it says.
+    # MISSING signal keeps meaning what it says. grok shares the split-stream shape, so it
+    # gets the same guard: a lone newline must not pass for a deliverable.
     $lines += "if ((Test-Path '$out') -and -not ([IO.File]::ReadAllText('$out').Trim())) { [IO.File]::WriteAllText('$out','') }"
 } elseif ($Agent -ne 'codex') {
     $lines += "if (Test-Path '$log') { Get-Content '$log' -Tail 400 | Set-Content '$out' -Encoding UTF8 }"
@@ -244,3 +299,6 @@ $proc = Start-DetachedRunner $runner
 Write-Output "preflight ok: $wt"
 Write-Output "$Name PID=$($proc.Id) agent=$Agent worktree=$(Split-Path $wt -Leaf) model=$Model mode=$(if($ReadOnly){'readonly'}else{'write'})"
 Write-Output "sentinel: $runs/$Name.{log,out,before,exit}"
+# Printed so the relay address is visible without opening a file, and as the reminder that
+# on this lane a 0-byte .log is the healthy shape -- not a dead run.
+if ($Agent -eq 'grok') { Write-Output "grok: session=$grokSid (in $Name.session-id) | .out is the deliverable, a 0-byte .log is NORMAL on success" }

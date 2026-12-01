@@ -48,12 +48,13 @@ npx skills add shaokeyibb/agent-delegation -g -a claude-code -y
 | `AGENT_MODEL` | 所有通路共用的模型 id |
 | `AGENT_MODEL_<AGENT>` | 单条通路覆盖，例如 `AGENT_MODEL_CODEX`、`AGENT_MODEL_DEEPSEEK_HARNESS` |
 | `AGENT_CLI_<AGENT>` | 改指可执行文件（换个名字，或给绝对路径） |
-| `AGENT_EFFORT[_<AGENT>]` | 有这一档的 CLI 的推理档位（codex 的 effort、omp 的 `--thinking`、opencode 的 `--variant`） |
+| `AGENT_EFFORT[_<AGENT>]` | 有这一档的 CLI 的推理档位（codex 的 effort、omp 的 `--thinking`、opencode 的 `--variant`、grok 的 `--reasoning-effort`） |
 | `AGENT_RUNS` | 哨兵目录（默认 `<repo>/.agent-runs/<agent>/`） |
 | `AGENT_WATCH_INTERVAL` | 监视器轮询秒数（默认 20） |
 
 agent 名里的连字符在变量名中变成下划线；`deepseek-harness` 的模型要写成
-`<provider>/<model>`，因为 `dsh` 是按 provider 路由的。
+`<provider>/<model>`，因为 `dsh` 是按 provider 路由的。`grok` 装在 `~/.grok/bin/` 而不是
+PATH 上的目录里，所以装好了 `command -v` 也照样看不见 —— 用 `AGENT_CLI_GROK` 指到它。
 
 自带的脚本就是普通的 bash 与 PowerShell —— 由你的 agent 调用，但你想手动跑也完全可以，
 不需要任何 agent host。Windows、macOS、Linux 全都能跑：bash 那半边守着 bash 3.2
@@ -61,21 +62,24 @@ agent 名里的连字符在变量名中变成下划线；`deepseek-harness` 的�
 
 ## 你的 agent 会学到什么
 
-**七条 CLI，一个接口。** `codex`、`cursor-agent`、`codebuddy`、`claude`、`omp`、`opencode`、
-`dsh`（DeepSeek Harness）之间的差异，弄错了会**静默失败** —— 只有一个是从 stdin 收任务书的；
-其余的你要是把大段任务书当命令行参数传，它们会**立刻返回、退出码 0**；有一个只要 stdin 没关
-就永远挂着；还有两个会让「只读」复核方大大方方地改你的代码树。这个 Skill 把这些差异全部抹平，
-并且明确写下**每条通路到底保证了什么**。
+**九条 CLI，一个接口。** `codex`、`cursor-agent`、`codebuddy`、`claude`、`omp`、`opencode`、
+`dsh`（DeepSeek Harness）、`grok`、`agy`（Antigravity，走 ACP）之间的差异，弄错了会**静默失败** —— 只有两个是从 stdin 或
+文件收任务书的；其余的你要是把大段任务书当命令行参数传，它们会**立刻返回、退出码 0**；有一个
+只要 stdin 没关就永远挂着；有两个会让「只读」复核方大大方方地改你的代码树；还有一个**日志为空
+恰恰是跑成功的样子**，而不是死了。这个 Skill 把这些差异全部抹平，并且明确写下**每条通路到底
+保证了什么**。
 
 | `--agent` | CLI | 只读通路 | 可续跑 |
 |---|---|---|---|
 | `codex` | `codex` | 自带沙箱 —— 写在 OS 层被挡 | 是 |
-| `cursor` | `cursor-agent` | `--plan` —— 只规划，不执行 | 否 |
+| `cursor` | `cursor-agent` | `--plan` —— 只规划，不执行 | 是，按 worktree 路径找到会话 |
 | `codebuddy` | `codebuddy` | 需要审批，而没人能批 | 是 |
 | `claude` | `claude` | 需要审批，而没人能批 | 是 |
 | `omp` | `omp` | `write`、`bash`、`eval` 一律被拒 | 是 |
 | `opencode` | `opencode` | 改写类工具被移除并拒绝（`bash` 仍可跑） | 是 |
 | `deepseek-harness` | `dsh` | 沙箱 `read-only`，审批失败即拒 | 否 |
+| `grok` | `grok` | `plan` —— 写工具**和**退回 shell 这两条都被拒 | 是，会话 id 在派发时就铸好 |
+| `agy` | `agy acp`（ACP 客户端） | 只批准读取、检索、思考、抓取类工具调用 | 是，`session/load` |
 
 **一份可以读、而不是只能信的哨兵。** 每次运行都写 `.before`（树快照）、`.log`、`.out`（交付物），
 以及 `.exit` —— 它**最后**才写，所以它的存在本身就是完成信号。`.out` 为空就是失败，

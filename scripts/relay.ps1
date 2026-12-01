@@ -13,11 +13,21 @@
   looks identical from the outside while carrying none of the context that justified
   relaying at all.
 
-  Two CLIs have no resume lane and say so rather than degrading: `cursor-agent`, and
-  `dsh --profile headless`, which is one task per process by construction.
+  `grok` is the one lane where nothing is scraped: the dispatch MINTED its session UUID
+  (-s) and wrote it to <run>.session-id, so the address is read from a file. That is also
+  the only thing that can work there -- a grok run that succeeded leaves an empty .log, so
+  there would be nothing to pattern-match.
+
+  One CLI has no resume lane and says so rather than degrading: `dsh --profile headless`,
+  which is one task per process by construction.
+
+  `cursor-agent` resumes with `--resume <chatId>`; its chats live under
+  ~/.cursor/chats/<md5 of the workspace path>/<chatId>/, so the relay reads the worktree's
+  own chat directory and takes the newest chat created since the previous run's dispatch.
+  The Windows form of the hashed path (separators, drive-letter case) is unverified.
 #>
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('codex','codebuddy','claude','omp','opencode','cursor','deepseek-harness')][string]$Agent,
+    [Parameter(Mandatory=$true)][ValidateSet('codex','codebuddy','claude','omp','opencode','cursor','deepseek-harness','grok','agy')][string]$Agent,
     [Parameter(Mandatory=$true)][string]$From,
     [Parameter(Mandatory=$true)][string]$Name,
     [Parameter(Mandatory=$true)][string]$Worktree,
@@ -28,11 +38,10 @@ param(
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/_common.ps1"
 
-if ($Agent -eq 'cursor') { throw "cursor has no resume lane: dispatch a fresh run instead" }
 if ($Agent -eq 'deepseek-harness') { throw "deepseek-harness headless is one task per process and cannot resume: dispatch a fresh run and restate the context" }
 
 $key = Get-AgentKey $Agent
-$exeFor = @{ codex = 'codex'; codebuddy = 'codebuddy'; claude = 'claude'; omp = 'omp'; opencode = 'opencode' }
+$exeFor = @{ codex = 'codex'; cursor = 'cursor-agent'; codebuddy = 'codebuddy'; claude = 'claude'; omp = 'omp'; opencode = 'opencode'; grok = 'grok'; agy = 'agy' }
 $exe = $exeFor[$Agent]
 $cliOverride = [Environment]::GetEnvironmentVariable("AGENT_CLI_$key")
 if ($cliOverride) { $exe = $cliOverride }
@@ -60,13 +69,27 @@ $briefPath = (Resolve-Path $Brief).Path
 
 $runs = if ($env:AGENT_RUNS) { $env:AGENT_RUNS } else { Join-Path (Join-Path $main '.agent-runs') $Agent }
 $fromLog = Join-Path $runs "$From.log"
-if (-not (Test-Path $fromLog)) { throw "no transcript for the previous run: $fromLog" }
+# grok and cursor are exempt: grok records the session in <run>.session-id and a run that
+# succeeded leaves an empty transcript; cursor's session is found from its own chat
+# directory, and a run stopped early may have left no transcript at all.
+if ($Agent -notin @('grok','cursor') -and -not (Test-Path $fromLog)) { throw "no transcript for the previous run: $fromLog" }
 
 # ---- find what to resume ------------------------------------------------------
-# Three shapes, none of them interchangeable, each failing loudly when it comes up empty.
+# Five shapes, none of them interchangeable, each failing loudly when it comes up empty.
 $sid = $null
 $sessionFile = $null
 switch ($Agent) {
+    { $_ -in @('grok','agy') } {
+        # The dispatch minted the UUID and wrote it down, so this is a read, not a search:
+        # no pattern can be mis-applied and no "newest session" heuristic can pick the
+        # wrong thread. It is also the only thing that CAN work here -- a successful grok
+        # run leaves an empty .log, with no session id to scrape out of it.
+        $sidFile = Join-Path $runs "$From.session-id"
+        if (Test-Path $sidFile) { $sid = (Get-Content -Raw $sidFile).Trim() }
+        if (-not $sid) {
+            throw "relay FAILED: no session id at $sidFile -- was '$From' dispatched by this skill's dispatch script? refusing to degrade into a fresh session (that discards the entire reason to relay)"
+        }
+    }
     'omp' {
         # The dispatch gave the run its own --session-dir, so the session is a PATH on disk
         # and `omp -r <path>` takes it directly. Nothing is scraped, so nothing can be misread.
@@ -77,6 +100,23 @@ switch ($Agent) {
             throw "relay FAILED: no session file under $sdir -- refusing to degrade into a fresh session (that discards the entire reason to relay)"
         }
         $sessionFile = $newest.FullName
+    }
+    'cursor' {
+        # cursor-agent files every chat under <chats>/<md5(workspace path)>/<chatId>/. The
+        # worktree path IS the key; within it take the newest chat since the dispatch.
+        $beforeFile = Join-Path $runs "$From.before"
+        $since = [DateTime]::MinValue
+        if (Test-Path $beforeFile) { $since = (Get-Item $beforeFile).LastWriteTimeUtc.AddSeconds(-60) }
+        $md5 = [System.Security.Cryptography.MD5]::Create()
+        $hash = -join ($md5.ComputeHash([Text.Encoding]::UTF8.GetBytes($wt)) | ForEach-Object { $_.ToString('x2') })
+        $chats = if ($env:CURSOR_CHATS_DIR) { $env:CURSOR_CHATS_DIR } else { Join-Path (Join-Path $HOME '.cursor') 'chats' }
+        $cdir = Join-Path $chats $hash
+        $newest = @(Get-ChildItem -Directory $cdir -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTimeUtc -ge $since } | Sort-Object LastWriteTimeUtc | Select-Object -Last 1)
+        if ($newest.Count -eq 0) {
+            throw "relay FAILED: no cursor chat under $cdir since run '$From' started -- refusing to degrade into a fresh session (that discards the entire reason to relay)"
+        }
+        $sid = $newest[0].Name
     }
     'opencode' {
         # opencode keeps its own session index. Ask it, filtered to this worktree and to
@@ -137,6 +177,13 @@ switch ($Agent) {
         $lines += "`$p | & '$exe' @a *> '$log'"
         $lines += "`$code = `$LASTEXITCODE"
     }
+    'cursor' {
+        # Same write lane as dispatch (--force); --resume continues the chat in place.
+        $lines += "`$prompt = [IO.File]::ReadAllText('$pointerFile')"
+        $lines += "`$a = @('-p','--output-format','text','--model','$Model','--force','--resume','$sid')"
+        $lines += "`$null | & '$exe' @a `$prompt *> '$log'"
+        $lines += "`$code = `$LASTEXITCODE"
+    }
     'codebuddy' {
         $lines += "`$prompt = [IO.File]::ReadAllText('$pointerFile')"
         $lines += "`$a = @('-p','--output-format','text','--model','$Model','-y','--permission-mode','bypassPermissions','--resume','$sid')"
@@ -165,9 +212,37 @@ switch ($Agent) {
         $lines += "$variant`$null | & '$exe' @a `$prompt *> '$log'"
         $lines += "`$code = `$LASTEXITCODE"
     }
+    'grok' {
+        # -r resumes IN PLACE and keeps the original session id (only --fork-session would
+        # mint a new one), so the follow-up stays in the same thread and the id carries
+        # forward unchanged. --prompt-file again, for the same reason as in dispatch.
+        # The relayed run gets write access: that is the point of relaying a reviewer into
+        # its own findings, and it stays sound because the review was harvested first.
+        $eff = if ($Effort) { $Effort } else { 'high' }
+        $newSid = Join-Path $runs "$Name.session-id"
+        $lines += "[IO.File]::WriteAllText('$newSid','$sid')"
+        $lines += "`$a = @('-m','$Model','--reasoning-effort','$eff','--permission-mode','bypassPermissions','-r','$sid','--prompt-file','$briefPath','--output-format','plain')"
+        $lines += "`$null | & '$exe' @a > '$out' 2> '$log'"
+        $lines += "`$code = `$LASTEXITCODE"
+    }
+    'agy' {
+        # session/load continues the same ACP session; write lane, as for grok above.
+        $py = if (Get-Command python3 -ErrorAction SilentlyContinue) { 'python3' } else { 'python' }
+        $newSid = Join-Path $runs "$Name.session-id"
+        $lines += "`$a = @('$PSScriptRoot/acp_client.py','--agent-cmd','$exe acp --dangerously-skip-permissions','--cwd','$wt','--brief','$briefPath','--model','$Model','--resume','$sid','--out','$out','--session-id-file','$newSid')"
+        $lines += "`$null | & '$py' @a *> '$log'"
+        $lines += "`$code = `$LASTEXITCODE"
+    }
 }
-if ($Agent -ne 'codex') {
+# codex writes .out itself (-o); grok's stdout IS .out and must not be overwritten by a
+# tail of its (empty) stderr -- that would turn every successful run into result=MISSING.
+if ($Agent -notin @('codex','grok','agy')) {
     $lines += "if (Test-Path '$log') { Get-Content '$log' -Tail 400 | Set-Content '$out' -Encoding UTF8 }"
+}
+if ($Agent -in @('grok','agy')) {
+    # On the split-stream lane .out is the agent's own stdout, and a lone newline would
+    # read as a deliverable. The tail-of-transcript lanes are left exactly as they were.
+    $lines += "if ((Test-Path '$out') -and -not ([IO.File]::ReadAllText('$out').Trim())) { [IO.File]::WriteAllText('$out','') }"
 }
 $lines += "`"`$code`" | Set-Content '$exitf' -Encoding UTF8"
 

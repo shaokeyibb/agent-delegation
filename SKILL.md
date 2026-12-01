@@ -1,6 +1,6 @@
 ---
 name: agent-delegation
-description: Run any coding-agent CLI (codex, cursor, codebuddy, claude, omp, opencode, deepseek-harness) as a detached background worker on a git worktree — dispatch it, watch the sentinel it writes, relay a finished reviewer into its own fix, and prove what it claims. Use when handing a long task to an agent CLI, when a dispatched run needs watching or has gone quiet, when a review's findings should become the next run, or when a run reports a lock it never proved.
+description: Run any coding-agent CLI (codex, cursor, codebuddy, claude, omp, opencode, deepseek-harness, grok, agy) as a detached background worker on a git worktree — dispatch it, watch the sentinel it writes, relay a finished reviewer into its own fix, and prove what it claims. Use when handing a long task to an agent CLI, when a dispatched run needs watching or has gone quiet, when a review's findings should become the next run, or when a run reports a lock it never proved.
 ---
 
 # Agent Delegation
@@ -10,36 +10,56 @@ It gets its own window, runs for hours after your turn ends, and costs you only 
 you write and the result you read. That makes it the right shape for work measured in
 hours — and the wrong shape for anything you'd rather just do.
 
-This skill covers the **running** of such a worker, across seven CLIs behind one entry
+This skill covers the **running** of such a worker, across nine CLIs behind one entry
 point. Scripts come in both `.sh` and `.ps1`; they behave identically, and both run on
 Windows, macOS, and Linux.
 
-## The seven lanes
+## The nine lanes
 
 | agent | CLI | write lane | read-only lane | resume |
 |---|---|---|---|---|
 | `codex` | `codex exec` | `--dangerously-bypass-approvals-and-sandbox` | omit it — its own sandbox is read-only | `codex exec resume <sid>` |
-| `cursor` | `cursor-agent` | `--force` | `--plan --trust` | none — dispatch fresh |
+| `cursor` | `cursor-agent` | `--force` | `--plan --trust` | `--resume <chatId>`, chat found by worktree path |
 | `codebuddy` | `codebuddy` | `-y --permission-mode bypassPermissions` | omit them | `--resume <sid>` |
 | `claude` | `claude` | `--dangerously-skip-permissions` | omit it | `-r <sid>` |
 | `omp` | `omp -p` | `--approval-mode yolo` | `--approval-mode always-ask` | `-r <session file>` |
 | `opencode` | `opencode run` | `--auto` | `--auto` **plus** a deny-only agent | `--session <sid>` |
 | `deepseek-harness` | `dsh --profile headless` | preset `danger-full-access` | preset `read-only` | none — one task per process |
+| `grok` | `grok --prompt-file` | `--permission-mode bypassPermissions` | `--permission-mode plan` | `-r <sid>`, minted at dispatch |
+| `agy` | `agy acp`, driven by `scripts/acp_client.py` | `--dangerously-skip-permissions` | no skip flag; the client approves only read / search / think / fetch | `session/load <sid>`, written at session start |
 
 **No model id is hard-coded anywhere in this skill.** Pass `--model`, or set
 `AGENT_MODEL_<AGENT>` / `AGENT_MODEL`. Ids change; a stale default fails late and looks
 like a task problem rather than a config one. Hyphens in an agent name become underscores
 in its variables (`AGENT_MODEL_DEEPSEEK_HARNESS`), `AGENT_CLI_<AGENT>` retargets the
 executable, and `deepseek-harness` takes `<provider>/<model>` because dsh routes by
-provider.
+provider. `grok` installs into `~/.grok/bin/` rather than a PATH directory, so a working
+install is routinely invisible to `command -v` — point `AGENT_CLI_GROK` at it. Its
+`--reasoning-effort` takes `xhigh`, `high`, `medium` or `low`, and the CLI **rejects**
+anything else with exit 1 instead of silently falling back, so a typo fails at dispatch
+rather than downgrading the run; the lane defaults to `high`.
+
+**`agy` specifics.** Model ids carry the effort (`…-low`, `…-high`) or are orchestrator
+models that take none, so `--effort` is ignored on this lane; the client checks the id
+against the models the session offers and fails at dispatch on a typo. stdout is the JSONL
+transcript of `session/update` messages (log growth still means *alive*), and the client
+writes `.out` itself: the assistant text after the **last** tool call, so narration between
+tool calls is not mistaken for the deliverable. Measured on the read-only lane: when the
+client refuses an edit, the agent may end the turn **with no message at all** — `.out` is
+empty and the monitor reports `MISSING`. Brief a read-only `agy` reviewer to report, not
+to try writing.
 
 Four differences fail **silently** if you get them wrong:
 
 **How the brief reaches the agent.** `codex` takes it on stdin, so multi-line quoting
-never has to survive a shell. The others take argv — and passing a large brief as an argv
-element makes the CLI return immediately with a few-byte log and **exit code 0**, which a
-monitor reports as `DONE`. So they are handed the brief's **path** and read the file
-themselves. The dispatch scripts already do this.
+never has to survive a shell. `grok` has `--prompt-file`, which reads it off disk directly.
+`agy` is not driven through a print mode at all: the lane speaks ACP (Agent Client
+Protocol, stdio JSON-RPC) to `agy acp`, and the brief's path goes in as the prompt of one
+`session/prompt` turn.
+The others take argv — and passing a large brief as an argv element makes the CLI return
+immediately with a few-byte log and **exit code 0**, which a monitor reports as `DONE`. So
+they are handed the brief's **path** and read the file themselves. The dispatch scripts
+already do this.
 
 **An open stdin.** Measured: `opencode run` with an inherited stdin sits there **forever**
 — no output, no `.exit`, a zero-byte log, indistinguishable from a dead run. The same
@@ -57,6 +77,8 @@ lane is launched with stdin closed for that reason; do not "simplify" it away.
 | `omp` | `write`, `bash`, and `eval` alike — each refuses with *"requires approval but no interactive UI available"* | reads, greps, globs |
 | `opencode` | the mutating **tools**, removed and denied | **`bash`** — a shell redirect still writes |
 | `deepseek-harness` | writes, at the sandbox; approvals fail closed with no answerer | reading, running commands |
+| `grok` | the write tool **and** the shell fallback — measured: refused the tool, then tried a shell command to create the file anyway, and that was refused too; the file did not appear | reading, running read-only commands (`git log -1 --format=%s` returned the real subject) |
+| `agy` | every tool call whose ACP kind is not read / search / think / fetch — edits **and** shell commands, since a read-only command cannot be told from a writing one | reading files, searching |
 
 Two of those are worth stating plainly, because the obvious guess is wrong in both:
 `omp -p` **writes files with no permission flag at all**, so omitting one does not make a
@@ -67,6 +89,12 @@ deny-only agent definition through `OPENCODE_CONFIG_CONTENT`, which outranks any
 
 Because opencode's read-only lane stops at the tool boundary rather than the OS, treat its
 `.before` diff as the real check — see Harvest — not as a formality.
+
+`grok`'s `plan` mode is the strongest read-only lane of the nine, and it is the one place
+where the *name* does not mislead: unlike opencode's `plan` agent, it holds against the
+shell fallback as well as the tool. That makes it the lane to reach for when a reviewer
+must be provably unable to edit — but it is an expensive model on a small quota, so spend
+it on complex implementation, investigation, and review rather than on routine passes.
 
 **Permissions and models that live in a settings file, not in a flag.**
 `dsh --profile headless` has no `--model` and no permission flag: both come from its
@@ -148,6 +176,24 @@ Judge from **newly dispatched** runs; two new ones failing means the config chan
 the whole run and log growth cannot tell you whether it is alive. Fall back to process CPU
 time and the tree's own state (HEAD, dirty count, branch pointer).
 
+**On `grok` a zero-byte `.log` is the shape of SUCCESS, not of a dead run** — the inversion
+of every other lane, so read it the other way round here. Its streams are split like dsh's:
+stdout is exactly the final answer (`.out`) and stderr carries **errors only** (`.log`).
+Measured: a healthy run left `.out` at 169 bytes and `.log` at 0; an invalid
+`--reasoning-effort` left `.out` at 0 and `.log` at 211. So on this lane the pair reads:
+
+```
+.out non-empty  +  .log empty      =>  normal, healthy completion.
+.out empty      +  .log non-empty  =>  it failed; the reason is in .log.
+.out empty      +  .log empty      =>  nothing happened at all -- check the process.
+```
+
+Two consequences. Liveness cannot be judged from log growth on this lane at all — use
+process CPU time and the worktree's own state. And `cause=AUTH` / `cause=LIMIT` are not
+*measured* wordings for grok: the watcher's patterns are the other CLIs' phrasings, and
+deliberately exhausting a small quota to learn grok's is not worth the spend. Treat a
+missing cause line as "unknown", not "not a credential problem", and read `.log` yourself.
+
 **Measure logs with a stat call, not a directory listing.** Some shells' listing commands
 report a cached directory entry — `0` bytes — for a file being actively written, which
 reads exactly like a dead run.
@@ -156,7 +202,8 @@ reads exactly like a dead run.
 repository, and bash 3.2+ or PowerShell 7. `AGENT_RUNS` relocates the sentinel directory
 (default `<repo>/.agent-runs/<agent>/`); `AGENT_EFFORT` / `AGENT_EFFORT_<AGENT>` set the
 reasoning level where the CLI has one — codex's `model_reasoning_effort`, omp's
-`--thinking`, opencode's `--variant`. `dsh` has no such flag and ignores it.
+`--thinking`, opencode's `--variant`, grok's `--reasoning-effort`. `dsh` has no such flag
+and ignores it.
 
 **Platform.** Both script sets run everywhere: the bash scripts hold to bash 3.2, because
 that is still the system bash on macOS — the earlier `declare -A` in the watcher loop was
@@ -256,9 +303,19 @@ When a read-only reviewer finishes and its findings *are* the follow-up work, re
 same session rather than briefing a fresh one — it already holds the whole branch in
 context. `scripts/relay.sh` (or `.ps1`) finds the previous session and continues it.
 
-Where that session lives differs, and only one of the three shapes is a log scrape:
+Where that session lives differs, and only one of the six shapes is a log scrape:
 
 - **`codex`, `codebuddy`, `claude`** — the id is in the previous `.log`.
+- **`agy`** — the ACP client writes the session id to `<run>.session-id` the moment
+  `session/new` returns, and the relay calls `session/load` on it. Nothing is scraped.
+  Measured end to end: the relayed turn named a file created only in the first run.
+- **`grok`** — the id was **minted at dispatch** (`-s <UUID>`) and written to
+  `<run>.session-id`, so the relay reads an exact address off disk: no pattern to
+  mis-apply, no "newest session" heuristic to pick the wrong thread. It is also the only
+  shape that *could* work here — a successful grok run leaves an empty `.log`, so there
+  would be nothing to scrape. `-r` resumes in place and keeps the original id (only
+  `--fork-session` mints a new one), so the thread stays one thread. Measured end to end:
+  the relayed run answered a fact stated only in the first run's brief.
 - **`omp`** — the dispatch gave the run its own `--session-dir`, so the session is a *path*
   and `-r <path>` takes it directly. Nothing is scraped, so nothing can be misread.
 - **`opencode`** — its own session index answers, listed **from the worktree** (opencode
@@ -266,9 +323,19 @@ Where that session lives differs, and only one of the three shapes is a log scra
   miss the run entirely) and filtered to sessions created no earlier than the previous
   run's dispatch.
 
-`cursor` and `deepseek-harness` have no resume lane and say so rather than degrading —
-dsh's headless profile is one task per process by construction. Dispatch fresh and restate
-the context.
+- **`cursor`** — `cursor-agent --resume <chatId>` continues a chat in place. Its chats live
+  under `~/.cursor/chats/<md5 of the workspace path>/<chatId>/`, so the relay hashes the
+  worktree path, lists that one directory, and takes the newest chat created since the
+  previous run's dispatch. The worktree path is the key, so another worktree's chat cannot
+  be picked up. Verified so far: `--resume [chatId]` in `cursor-agent` 2026.10.22 help, and
+  the md5-of-path layout matched six live worktrees. An end-to-end relay (the resumed run
+  recalling a fact from the first brief) has **not** been measured yet — measure it before
+  leaning on it, and treat a resumed run that ignores the first brief as a failed relay.
+  Stopping a run mid-way and relaying a correction is the use case: a brief edited on disk
+  after dispatch is **not** seen by a running cursor agent, which read it once at start.
+
+`deepseek-harness` has no resume lane and says so rather than degrading — dsh's headless
+profile is one task per process by construction. Dispatch fresh and restate the context.
 
 **The one invariant: whoever changed the code is never the one who signs off on it.**
 Relaying a reviewer into a fix is sound — its review was written and harvested before it
