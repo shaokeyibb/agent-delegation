@@ -15,9 +15,9 @@
   This skill deliberately hard-codes no model id -- ids change, and a stale default
   fails late in a way that looks like a task problem rather than a config one.
   For deepseek-harness the model is `<provider>/<model>` (dsh routes by provider).
-  grok additionally writes <runs>/<name>.session-id: its session UUID is MINTED at
-  dispatch rather than scraped afterwards, which is also the only thing that can work
-  there -- a grok run that succeeds leaves an empty .log.
+  ACP lanes (agy, cursor, omp, grok) write <runs>/<name>.session-id when the session
+  exists. omp's read-only lane is the print fallback declared in acp_client.py and
+  does not create one.
 
   Runs on PowerShell 7 across Windows, macOS, and Linux: no `\`-shaped path
   arithmetic, no Windows-only process flags, and the temp directory comes from
@@ -93,7 +93,7 @@ $log = Join-Path $runs "$Name.log"
 $out = Join-Path $runs "$Name.out"
 $before = Join-Path $runs "$Name.before"
 $exitf = Join-Path $runs "$Name.exit"
-# grok only: the relay reads its session address from here instead of scraping a log.
+# ACP lanes: the client writes the session id here. A print fallback leaves it absent.
 $sidFile = Join-Path $runs "$Name.session-id"
 foreach ($f in @($log, $out, $before, $exitf)) { if ([IO.File]::Exists($f)) { [IO.File]::Delete($f) } }
 # --ignored is required: plain --porcelain hides ignored paths, so a run that wrote a
@@ -146,15 +146,6 @@ if ($Agent -eq 'deepseek-harness') {
     Write-Utf8File $runPatch "- id: settings`n  config:`n    path: $runSettings`n    watch: false`n"
 }
 
-# ---- grok: mint the session id at dispatch ------------------------------------
-# Every other lane learns its session id afterwards by scraping the transcript. grok takes
-# one up front (-s <UUID>, for a NEW conversation only), so it is minted here and written
-# beside the sentinel: the relay then reads an exact address from a file and cannot
-# mis-read a pattern or degrade into a fresh session. It is also the only workable option
-# here -- a grok run that SUCCEEDS leaves an empty .log, so there is nothing to scrape.
-$grokSid = $null
-if ($Agent -eq 'grok') { $grokSid = [guid]::NewGuid().ToString() }
-
 # ---- opencode: per-run read-only agent ----------------------------------------
 # opencode's own `plan` agent sets edits to ASK, and --auto approves anything not
 # explicitly DENIED -- so `--agent plan --auto` is a writing agent. The read-only lane
@@ -190,20 +181,6 @@ switch ($Agent) {
         $lines += "$perm`$null | & '$exe' @a `$prompt *> '$log'"
         $lines += "`$code = `$LASTEXITCODE"
     }
-    'omp' {
-        # Measured: `omp -p` WRITES FILES with no permission flag at all, so omitting one
-        # does not make a read-only lane. always-ask is what does: with no interactive UI
-        # every mutating tool comes back "requires approval but no interactive UI available"
-        # while the read tools keep working, and the run still exits 0.
-        $mode = if ($ReadOnly) { 'always-ask' } else { 'yolo' }
-        $sessionDir = Join-Path $runs "$Name.session"
-        $think = if ($Effort) { "`$a += @('--thinking','$Effort'); " } else { '' }
-        $lines += "New-Item -ItemType Directory -Force -Path '$sessionDir' | Out-Null"
-        $lines += "`$prompt = [IO.File]::ReadAllText('$pointerFile')"
-        $lines += "`$a = @('-p','--model','$Model','--approval-mode','$mode','--session-dir','$sessionDir')"
-        $lines += "$think`$null | & '$exe' @a `$prompt *> '$log'"
-        $lines += "`$code = `$LASTEXITCODE"
-    }
     'opencode' {
         # Two flags, two different reasons, and only one of them is about the hang:
         # --auto because a detached worker has nobody to approve anything, and the closed
@@ -223,33 +200,11 @@ switch ($Agent) {
         $lines += "$variant`$null | & '$exe' @a `$prompt *> '$log'"
         $lines += "`$code = `$LASTEXITCODE"
     }
-    'grok' {
-        # --prompt-file reads the brief off disk, so the argv-size trap that ends a run
-        # instantly with a few-byte log and exit 0 does not apply here.
-        #
-        # Read-only lane = --permission-mode plan, the strongest of the eight. Measured:
-        # the write tool is refused, the model then TRIES THE SHELL to create the file
-        # anyway, and that is refused too -- the file did not appear. Read-only commands
-        # still run (`git log -1 --format=%s` returned the real subject), so a reviewer can
-        # still inspect and query. Contrast opencode, whose read-only lane stops at the
-        # tool boundary and leaves bash able to write through a redirect.
-        #
-        # Streams split like dsh's: stdout is exactly the final answer, stderr carries
-        # errors only. So .out is the deliverable with no tail heuristic -- and a 0-byte
-        # .log is the NORMAL shape of a healthy run, so log growth cannot judge liveness.
-        $perm = if ($ReadOnly) { 'plan' } else { 'bypassPermissions' }
-        # high, not medium: this lane is reserved for work that earns an expensive model.
-        # Valid levels are xhigh, high, medium, low, and the CLI rejects anything else
-        # (exit 1) instead of silently falling back, so a typo fails at dispatch.
-        $eff = if ($Effort) { $Effort } else { 'high' }
-        $lines += "[IO.File]::WriteAllText('$sidFile','$grokSid')"
-        $lines += "`$a = @('-m','$Model','--reasoning-effort','$eff','--permission-mode','$perm','-s','$grokSid','--prompt-file','$briefPath','--output-format','plain')"
-        $lines += "`$null | & '$exe' @a > '$out' 2> '$log'"
-        $lines += "`$code = `$LASTEXITCODE"
-    }
-    { $_ -in @('agy','cursor') } {
+    { $_ -in @('agy','cursor','omp','grok') } {
         # ACP, not print mode. Per-CLI command, skip flag, model switch and read-only policy
         # live in acp_client.py. The client writes the session id, the JSONL transcript and .out.
+        # --effort is ignored for agy and cursor. omp writes it to config id thinking when passed.
+        # grok writes it to config id reasoning_effort; the client supplies the lane default when omitted.
         if (-not (Get-Command python3 -ErrorAction SilentlyContinue) -and -not (Get-Command python -ErrorAction SilentlyContinue)) { throw "$Agent lane needs python on PATH (it runs scripts/acp_client.py)" }
         $py = if (Get-Command python3 -ErrorAction SilentlyContinue) { 'python3' } else { 'python' }
         $ro = if ($ReadOnly) { ",'--read-only'" } else { '' }
@@ -272,11 +227,11 @@ switch ($Agent) {
 }
 # codex writes .out itself via -o and dsh writes it as stdout; the others get it from the
 # tail of the transcript.
-if ($Agent -in @('deepseek-harness','grok','agy','cursor')) {
+if ($Agent -in @('deepseek-harness','grok','agy','cursor','omp')) {
     # A dsh run with no assistant message still prints one empty line, and a one-byte .out
     # is not "missing" to anything reading it. Normalise it back to empty so the monitor's
-    # MISSING signal keeps meaning what it says. grok shares the split-stream shape, so it
-    # gets the same guard: a lone newline must not pass for a deliverable.
+    # MISSING signal keeps meaning what it says. The ACP lanes share that guard: a lone
+    # newline must not pass for a deliverable.
     $lines += "if ((Test-Path '$out') -and -not ([IO.File]::ReadAllText('$out').Trim())) { [IO.File]::WriteAllText('$out','') }"
 } elseif ($Agent -ne 'codex') {
     $lines += "if (Test-Path '$log') { Get-Content '$log' -Tail 400 | Set-Content '$out' -Encoding UTF8 }"
@@ -291,6 +246,3 @@ $proc = Start-DetachedRunner $runner
 Write-Output "preflight ok: $wt"
 Write-Output "$Name PID=$($proc.Id) agent=$Agent worktree=$(Split-Path $wt -Leaf) model=$Model mode=$(if($ReadOnly){'readonly'}else{'write'})"
 Write-Output "sentinel: $runs/$Name.{log,out,before,exit}"
-# Printed so the relay address is visible without opening a file, and as the reminder that
-# on this lane a 0-byte .log is the healthy shape -- not a dead run.
-if ($Agent -eq 'grok') { Write-Output "grok: session=$grokSid (in $Name.session-id) | .out is the deliverable, a 0-byte .log is NORMAL on success" }

@@ -55,7 +55,7 @@ rather than a config one.
 | `AGENT_MODEL` | model id for every lane |
 | `AGENT_MODEL_<AGENT>` | per-lane override, e.g. `AGENT_MODEL_CODEX`, `AGENT_MODEL_DEEPSEEK_HARNESS` |
 | `AGENT_CLI_<AGENT>` | retarget the executable (a different name, or an absolute path) |
-| `AGENT_EFFORT[_<AGENT>]` | reasoning level where the CLI has one (codex effort, omp `--thinking`, opencode `--variant`, grok `--reasoning-effort`) |
+| `AGENT_EFFORT[_<AGENT>]` | reasoning level where the CLI has one (codex effort, omp config `thinking`, opencode `--variant`, grok config `reasoning_effort`) |
 | `AGENT_RUNS` | where the sentinel lives (default `<repo>/.agent-runs/<agent>/`) |
 | `AGENT_WATCH_INTERVAL` | poll seconds for the watcher (default 20) |
 
@@ -72,10 +72,9 @@ path or process handling.
 
 **Nine CLIs, one interface.** `codex`, `cursor-agent`, `codebuddy`, `claude`, `omp`,
 `opencode`, `dsh` (DeepSeek Harness), `grok` (Grok Build), and `agy` (Antigravity) differ in ways that fail *silently* if you
-get them wrong — only two take the brief off stdin or a file, `cursor` and `agy` take its path over ACP, and the others return instantly with
+get them wrong — only `codex` takes the brief on stdin, `cursor`, `agy`, `omp`, and `grok` take its path over ACP (`omp`'s read-only lane is a print fallback), and the others return instantly with
 exit code 0 if you pass a large brief as an argument, one hangs forever on an inherited
-stdin, two of them will happily let a "read-only" reviewer write to your tree, and on one a
-zero-byte log is the shape of *success* rather than of a dead run. The skill normalises all
+stdin, and one of them will happily let a "read-only" reviewer write to your tree. The skill normalises all
 of it, and writes down which lane guarantees what.
 
 | `--agent` | CLI | read-only lane | resume |
@@ -84,10 +83,10 @@ of it, and writes down which lane guarantees what.
 | `cursor` | `cursor-agent acp` | `mode=ask` — reads and searches, no writes | yes, `session/load` |
 | `codebuddy` | `codebuddy` | approvals nobody can grant | yes |
 | `claude` | `claude` | approvals nobody can grant | yes |
-| `omp` | `omp` | `write`, `bash` and `eval` all refused | yes |
+| `omp` | `omp acp` on the write lane; read-only is `omp -p --approval-mode always-ask` | print `always-ask` — write, bash, and eval refused | yes, `session/load`, for an ACP write session |
 | `opencode` | `opencode` | mutating tools removed and denied (`bash` still runs) | yes |
 | `deepseek-harness` | `dsh` | sandbox `read-only`, approvals fail closed | no |
-| `grok` | Grok Build, `grok` | `plan` — write tool *and* shell fallback both refused | yes, id minted at dispatch |
+| `grok` | Grok Build, `grok agent stdio` | `session/set_mode` `ask` — file write and shell write both refused | yes, `session/load` |
 | `agy` | `agy acp` (ACP client) | no read-only lane — the server edits without asking, so `--read-only` exits 2 | yes, `session/load` |
 
 **A sentinel it can read instead of trusting.** Every run writes `.before` (tree snapshot),
@@ -120,9 +119,10 @@ every guard in this skill is there because the thing it guards against actually 
   nothing goes red.
 - A green static gate and a red test suite coexist happily, if the consumer surface was taken
   by grepping imports.
-- `omp -p` writes files with no permission flag at all, so a reviewer dispatched "without the
-  write flag" is not read-only — and opencode's own `plan` agent asks rather than denies, so
-  `--auto` approves the edits it was supposed to stop.
+- `omp` completes an edit without `session/request_permission`, and `mode=plan` writes a plan
+  file and then the requested file, so the read-only lane is the print fallback
+  `omp -p --approval-mode always-ask` (write, bash, and eval refused) — and opencode's own
+  `plan` agent asks rather than denies, so `--auto` approves the edits it was supposed to stop.
 - `opencode run` with an inherited stdin never returns, never writes `.exit`, and leaves a
   zero-byte log: a live process that a monitor cannot distinguish from a dead one.
 - `dsh` reads its model and its permission preset from a settings file that **outranks** the

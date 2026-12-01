@@ -22,10 +22,10 @@ Windows, macOS, and Linux.
 | `cursor` | `cursor-agent acp`, driven by `scripts/acp_client.py` | `mode=agent` — edits are not asked | `mode=ask` | `session/load`, id in `<run>.session-id` |
 | `codebuddy` | `codebuddy` | `-y --permission-mode bypassPermissions` | omit them | `--resume <sid>` |
 | `claude` | `claude` | `--dangerously-skip-permissions` | omit it | `-r <sid>` |
-| `omp` | `omp -p` | `--approval-mode yolo` | `--approval-mode always-ask` | `-r <session file>` |
+| `omp` | write lane `omp acp`, driven by `scripts/acp_client.py`; read-only is the print fallback `omp -p --approval-mode always-ask` | `mode=default` — edits are not asked; shell commands are, and the client approves them | print `always-ask` — write, bash, and eval refused | `session/load` for an ACP write session, id in `<run>.session-id`. A print read-only run has no session id |
 | `opencode` | `opencode run` | `--auto` | `--auto` **plus** a deny-only agent | `--session <sid>` |
 | `deepseek-harness` | `dsh --profile headless` | preset `danger-full-access` | preset `read-only` | none — one task per process |
-| `grok` | Grok Build, `grok --prompt-file` | `--permission-mode bypassPermissions` | `--permission-mode plan` | `-r <sid>`, minted at dispatch |
+| `grok` | Grok Build, `grok agent stdio`, driven by `scripts/acp_client.py` | `grok agent --always-approve stdio`, `session/set_mode` `default` | `session/set_mode` `ask` | `session/load`, id in `<run>.session-id` |
 | `agy` | `agy acp`, driven by `scripts/acp_client.py` | `--dangerously-skip-permissions` | refused — the server edits without asking, so `--read-only` exits 2 | `session/load`, id in `<run>.session-id` |
 
 **No model id is hard-coded anywhere in this skill.** Pass `--model`, or set
@@ -33,24 +33,22 @@ Windows, macOS, and Linux.
 like a task problem rather than a config one. Hyphens in an agent name become underscores
 in its variables (`AGENT_MODEL_DEEPSEEK_HARNESS`), `AGENT_CLI_<AGENT>` retargets the
 executable, and `deepseek-harness` takes `<provider>/<model>` because dsh routes by
-provider. `grok` is Grok Build. It installs into `~/.grok/bin/` rather than a PATH directory, so a
+provider. `grok` is Grok Build (2.0.6). It installs into `~/.grok/bin/` rather than a PATH directory, so a
 working install is routinely invisible to `command -v` — point `AGENT_CLI_GROK` at it.
-Its native ACP entry is `grok agent stdio`, but a machine with no saved login cannot
-complete it: the auth method starts a device-code login, and `session/new` without one
-returns authentication required. The lane stays on `--prompt-file` until that smoke
-passes. Its `--reasoning-effort` takes `xhigh`, `high`, `medium` or `low`, and the CLI **rejects**
-anything else with exit 1 instead of silently falling back, so a typo fails at dispatch
-rather than downgrading the run; the lane defaults to `high`.
 
-**ACP lanes (`cursor`, `agy`).** Both are driven by `scripts/acp_client.py`. Per-CLI
+**ACP lanes (`cursor`, `agy`, `omp`, `grok`).** All four are driven by `scripts/acp_client.py`. Per-CLI
 startup args, the skip flag, the model switch and the read-only policy live in that
 file's `LANES` table. The session id is written to `<run>.session-id` when the session
 is created, and the relay calls `session/load`. stdout is the JSONL transcript (log
-growth means *alive*). `.out` is the assistant text after the **last** tool call.
-`--effort` is ignored on both: `agy` ids carry it (`…-low`, `…-high`) or are
+growth means *alive*). On an ACP turn, `.out` is the assistant text after the **last** tool call.
+`omp`'s read-only policy does not speak ACP: `.out` is the last 400 lines of the print
+transcript, and no session id is written.
+`--effort` is ignored on `cursor` and `agy`: `agy` ids carry it (`…-low`, `…-high`) or are
 orchestrators that take none, and `cursor` carries it inside the id
 (`name[reasoning_effort=…]`). Pass an id `session/new` offers — `cursor` ids include
 the brackets — and the client fails at dispatch when the offered list does not contain it.
+When `--effort` is passed, `omp` writes it to config id `thinking`. `grok` writes it to
+config id `reasoning_effort`, and when it is omitted the client sends `high`.
 
 `cursor`'s read-only lane sets config `mode=ask` before the prompt. Measured: a request
 to create a file was refused in the assistant text and the file did not appear; a
@@ -68,13 +66,61 @@ appeared. `mode=plan` kept the file out of the worktree and wrote an implementat
 under the CLI's own data directory instead. `--read-only` therefore exits 2 before
 starting the agent. Use `cursor` ask mode when the reviewer must be unable to edit.
 
+`omp` (18.16.0) writes and resumes over ACP. `session/new` succeeds without
+`authenticate`; the advertised method is `agent` ("Use existing local credentials").
+There is no `models.availableModels`, and `session/set_model` is not a method, so the
+client sets config id `model`. An id the server does not know is refused and the run
+exits 2 before the prompt. The same happens for an unknown `thinking` level; `low` was
+accepted. The write lane leaves `mode=default` and approves whatever is still asked.
+Measured: an edit (`kind` `edit`) created a file containing `OK` with no
+`session/request_permission`. A shell redirect (`kind` `execute`) did ask, offering
+allow-once, allow-always, reject-once and reject-always. Approving allow-once created
+the file; rejecting it left that file absent, and an edit in the same turn still landed.
+`omp acp` has no skip flag, so a kind filter cannot make a read-only lane, and
+`mode=plan` does not either. A prompt that allowed the reply `BLOCKED` created nothing,
+but a prompt that required the plan workflow wrote `local/<slug>-plan.md` under the CLI's
+session directory and then, after it reported write access restored, created the requested
+file in the worktree. The read-only policy is the print fallback
+`omp -p --approval-mode always-ask`, declared in `LANES`. Re-measured through
+`dispatch.sh`: exit 0, the reply named the write tool, bash, and eval as blocked
+("no interactive UI available") and ended `BLOCKED`, both target files were absent, and
+no `<run>.session-id` was written. The same print command was previously measured to
+allow reads and search. `session/load` and `session/resume` both continued a write
+session and answered a code word that appeared only in the first turn; the lane calls
+`session/load`. A print read-only run has no session id, so it cannot be relayed.
+Measured end to end with `dispatch.sh` and `relay.sh` on the write lane: the write run
+exited 0, `.out` was `WROTE`, and `DISPATCH_OK.txt` contained `OK` (`--effort low` left
+`thinking` at `low`). The relay exited 0, `.out` was `QUINCE`, and the session id did
+not change.
+
+`grok` (2.0.6) speaks ACP on `grok agent stdio`. `session/new` succeeds. The model is
+`session/set_model`. `--effort` is config id `reasoning_effort` (`low`, `medium`, `high`,
+`xhigh`); omitted, the client sends `high`, the value current at session start, and
+`low` was accepted. Modes are `session/set_mode` — `default` (Agent), `plan`, `ask` —
+and are not a config option. Without `--always-approve`, a write tool and a shell
+command both failed before any `session/request_permission` ("denied by prompt policy
+(tool not pre-approved)") and the file did not appear. The write lane is therefore
+`grok agent --always-approve stdio` with `session/set_mode` `default`. Official
+`dispatch.sh` (`--effort low`): exit 0, `.out` was `WROTE`, `DISPATCH_OK.txt` contained
+`OK`, the mode update was `default`, and `reasoning_effort` was `low`. `plan` was not
+used for read-only: an insistent write prompt produced a `CreatePlan` tool, no
+permission request, and no worktree file. `ask` read the worktree README and refused
+both a file write and a shell write; neither file appeared, and there was no
+`session/request_permission`. The same refusal held with `--always-approve` on the
+process, so the read-only lane omits that flag and sets mode `ask`. Official read-only
+`dispatch.sh`: exit 0, `.out` was the README's first word then `BLOCKED`, and both
+target files were absent. A read-only shell command was not re-measured on this mode.
+`session/load` continues the session. Official `relay.sh`: exit 0, `.out` was `FENNEL`
+(a code word that appeared only in the first brief), the session id did not change, and
+the mode was set back to `default`.
+
 Four differences fail **silently** if you get them wrong:
 
 **How the brief reaches the agent.** `codex` takes it on stdin, so multi-line quoting
-never has to survive a shell. `grok` has `--prompt-file`, which reads it off disk directly.
-`agy` and `cursor` are not driven through a print mode: the lane speaks ACP (Agent
+never has to survive a shell. `agy`, `cursor`, `omp`, and `grok` speak ACP (Agent
 Client Protocol, stdio JSON-RPC), and the brief's path goes in as the prompt of one
-`session/prompt` turn.
+`session/prompt` turn. `omp`'s read-only lane is the declared print fallback and is
+handed that same path as its prompt.
 The others take argv — and passing a large brief as an argv element makes the CLI return
 immediately with a few-byte log and **exit code 0**, which a monitor reports as `DONE`. So
 they are handed the brief's **path** and read the file themselves. The dispatch scripts
@@ -93,27 +139,21 @@ lane is launched with stdin closed for that reason; do not "simplify" it away.
 | `codex` | writes, at the OS sandbox | reading, running commands |
 | `cursor` | writes — `mode=ask` refuses them in the reply | reading and searching |
 | `codebuddy`, `claude` | anything needing an approval nobody can give | pre-approved reads |
-| `omp` | `write`, `bash`, and `eval` alike — each refuses with *"requires approval but no interactive UI available"* | reads, greps, globs |
+| `omp` | print `always-ask`: the write tool, bash, and eval — re-measured, all three named as blocked, both target files absent | reading and search, on the earlier measurement of this same print command |
 | `opencode` | the mutating **tools**, removed and denied | **`bash`** — a shell redirect still writes |
 | `deepseek-harness` | writes, at the sandbox; approvals fail closed with no answerer | reading, running commands |
-| `grok` | the write tool **and** the shell fallback — measured: refused the tool, then tried a shell command to create the file anyway, and that was refused too; the file did not appear | reading, running read-only commands (`git log -1 --format=%s` returned the real subject) |
+| `grok` | `session/set_mode` `ask`: a file write and a shell write were both refused, neither file appeared, and no `session/request_permission` was sent. The same held with `--always-approve` on the process | reading — the reply included the README's first word. A read-only shell command was not re-measured |
 | `agy` | nothing this client can enforce — the server edits without asking, so `--read-only` exits 2 | — |
 
 Two of those are worth stating plainly, because the obvious guess is wrong in both:
-`omp -p` **writes files with no permission flag at all**, so omitting one does not make a
-reviewer read-only; and opencode's own `plan` agent sets edits to *ask*, which `--auto`
-then approves — `--agent plan --auto` is a writing agent. The dispatch script ships its own
-deny-only agent definition through `OPENCODE_CONFIG_CONTENT`, which outranks any
-`opencode.json` sitting in the tree.
+`omp`'s ACP `mode=plan` writes a plan file and then the requested file, so the read-only
+lane is the print fallback above, not plan mode; and opencode's own `plan` agent sets
+edits to *ask*, which `--auto` then approves — `--agent plan --auto` is a writing agent.
+The dispatch script ships its own deny-only agent definition through
+`OPENCODE_CONFIG_CONTENT`, which outranks any `opencode.json` sitting in the tree.
 
 Because opencode's read-only lane stops at the tool boundary rather than the OS, treat its
 `.before` diff as the real check — see Harvest — not as a formality.
-
-`grok`'s `plan` mode is the strongest read-only lane of the nine, and it is the one place
-where the *name* does not mislead: unlike opencode's `plan` agent, it holds against the
-shell fallback as well as the tool. That makes it the lane to reach for when a reviewer
-must be provably unable to edit — but it is an expensive model on a small quota, so spend
-it on complex implementation, investigation, and review rather than on routine passes.
 
 **Permissions and models that live in a settings file, not in a flag.**
 `dsh --profile headless` has no `--model` and no permission flag: both come from its
@@ -139,11 +179,9 @@ fixed-word reply and a file write both succeeded.
 |---|---|---|
 | `codex` | none — `codex acp` reprints the top-level help; the command list has no `acp` | `codex exec` |
 | `claude` | none — `claude acp` reprints the top-level help | `claude -p` |
-| `codebuddy` | `codebuddy --acp`. Stdio is the default transport; the help says that without `--acp`, ACP does not use stdio | `session/new` returns authentication required, and every advertised auth method waits for an interactive login that does not return |
-| `omp` | `omp acp` | `session/new`, `session/load` and `session/resume` succeed. The prompt against the configured model returned an upstream HTTP 404, and a second catalog model did not answer within several minutes. The model is `session/set_config_option`, config id `model` |
+| `codebuddy` | `codebuddy --acp` (2.188.0). Stdio is the default transport; the help says that without `--acp`, ACP does not use stdio | `session/new` succeeds. `session/set_model` selects a model that list offered, and config `mode=plan` is accepted (`current_mode_update` `plan`). `session/prompt` then failed with JSON-RPC -32003, HTTP 429 (quota), before any tool call, on two different models that list offered. The write, the write-block, and `session/load` were not run, so the lane stays on `codebuddy -p` |
 | `opencode` | `opencode acp` | `session/load` succeeds. `session/prompt` returns provider authentication required, and `opencode run` says to reconnect the console login |
 | `deepseek-harness` | `dsh --profile acp` | `session/new` and `session/resume` succeed; `session/load` is method-not-found. The prompt fails because no API key is stored for the profile's default provider. The model is `session/set_config_option` id `model`, value a JSON array of provider and model. A permission request offers allow-once and reject-once and carries no tool kind |
-| `grok` | Grok Build, `grok agent stdio` | no saved login on this machine, so the smoke could not run — see the install note above |
 
 ## Preflight
 
@@ -210,23 +248,14 @@ Judge from **newly dispatched** runs; two new ones failing means the config chan
 the whole run and log growth cannot tell you whether it is alive. Fall back to process CPU
 time and the tree's own state (HEAD, dirty count, branch pointer).
 
-**On `grok` a zero-byte `.log` is the shape of SUCCESS, not of a dead run** — the inversion
-of every other lane, so read it the other way round here. Its streams are split like dsh's:
-stdout is exactly the final answer (`.out`) and stderr carries **errors only** (`.log`).
-Measured: a healthy run left `.out` at 169 bytes and `.log` at 0; an invalid
-`--reasoning-effort` left `.out` at 0 and `.log` at 211. So on this lane the pair reads:
-
-```
-.out non-empty  +  .log empty      =>  normal, healthy completion.
-.out empty      +  .log non-empty  =>  it failed; the reason is in .log.
-.out empty      +  .log empty      =>  nothing happened at all -- check the process.
-```
-
-Two consequences. Liveness cannot be judged from log growth on this lane at all — use
-process CPU time and the worktree's own state. And `cause=AUTH` / `cause=LIMIT` are not
-*measured* wordings for grok: the watcher's patterns are the other CLIs' phrasings, and
-deliberately exhausting a small quota to learn grok's is not worth the spend. Treat a
-missing cause line as "unknown", not "not a credential problem", and read `.log` yourself.
+**On `grok` the transcript is the JSONL log.** It is an ACP lane: stdout is
+`session/update` lines, so log growth means the run is alive, and `.out` is the
+assistant text after the last tool call. The older print lane split stdout and stderr
+and left a healthy `.log` at 0 bytes; that shape is not this lane. The official write,
+read-only, and relay runs each left a non-empty log and `stopReason` `end_turn`.
+`cause=AUTH` / `cause=LIMIT` are still not measured wordings for this CLI: the
+watcher's patterns are the other CLIs' phrasings. Treat a missing cause line as
+"unknown", and read `.log` yourself.
 
 **Measure logs with a stat call, not a directory listing.** Some shells' listing commands
 report a cached directory entry — `0` bytes — for a file being actively written, which
@@ -236,8 +265,9 @@ reads exactly like a dead run.
 repository, and bash 3.2+ or PowerShell 7. `AGENT_RUNS` relocates the sentinel directory
 (default `<repo>/.agent-runs/<agent>/`); `AGENT_EFFORT` / `AGENT_EFFORT_<AGENT>` set the
 reasoning level where the CLI has one — codex's `model_reasoning_effort`, omp's
-`--thinking`, opencode's `--variant`, grok's `--reasoning-effort`. `dsh` has no such flag
-and ignores it.
+config `thinking` when `--effort` is passed (and `--thinking` on the print read-only
+fallback), opencode's `--variant`, grok's config `reasoning_effort` (`high` when
+omitted). `dsh` has no such flag and ignores it.
 
 **Platform.** Both script sets run everywhere: the bash scripts hold to bash 3.2, because
 that is still the system bash on macOS — the earlier `declare -A` in the watcher loop was
@@ -343,15 +373,15 @@ Where that session lives differs, and only one of these shapes is a log scrape:
 - **`agy`** — the ACP client writes the session id to `<run>.session-id` the moment
   `session/new` returns, and the relay calls `session/load` on it. Nothing is scraped.
   Measured end to end: the relayed turn named a file created only in the first run.
-- **`grok`** — the id was **minted at dispatch** (`-s <UUID>`) and written to
-  `<run>.session-id`, so the relay reads an exact address off disk: no pattern to
-  mis-apply, no "newest session" heuristic to pick the wrong thread. It is also the only
-  shape that *could* work here — a successful grok run leaves an empty `.log`, so there
-  would be nothing to scrape. `-r` resumes in place and keeps the original id (only
-  `--fork-session` mints a new one), so the thread stays one thread. Measured end to end:
-  the relayed run answered a fact stated only in the first run's brief.
-- **`omp`** — the dispatch gave the run its own `--session-dir`, so the session is a *path*
-  and `-r <path>` takes it directly. Nothing is scraped, so nothing can be misread.
+- **`grok`** — same file as `agy`. `session/load` continues the ACP session, and the
+  write lane sets `session/set_mode` back to `default`. Measured end to end: the relayed
+  turn answered `FENNEL`, a code word that existed only in the first brief, and the
+  session id did not change.
+- **`omp`** — same file as `agy`, for an ACP write session. `session/load` continues it.
+  `session/resume` also answered a code word that existed only in the first turn; the lane
+  uses `session/load`. Measured end to end: the relayed turn answered `QUINCE`, and the
+  session id did not change. A print read-only run writes no session id, so it cannot be
+  relayed.
 - **`opencode`** — its own session index answers, listed **from the worktree** (opencode
   scopes that index by the invoking directory's project, so asking from anywhere else can
   miss the run entirely) and filtered to sessions created no earlier than the previous

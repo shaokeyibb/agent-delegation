@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive one turn of an ACP (Agent Client Protocol) agent from a brief file, headless.
 
-    acp_client.py --lane <agy|cursor> --exe <binary> --cwd <worktree>
+    acp_client.py --lane <agy|cursor|omp|grok> --exe <binary> --cwd <worktree>
                   --brief <file> --out <run>.out --session-id-file <run>.session-id
                   [--model <id>] [--effort <level>] [--read-only] [--resume <session id>]
 
@@ -19,9 +19,13 @@ how a session is resumed, what the read-only lane does) live in LANES. The shell
 The write lane starts the agent with its skip flag when it has one, and this client
 approves anything it is still asked. A read-only policy of "config" sets the config
 option named in the table before the prompt and still refuses any permission request
-whose tool kind is not read / search / think / fetch. A policy of "unsupported" refuses
-to start: the server was measured completing edits without ever sending
-session/request_permission, so a kind filter would not be a read-only lane.
+whose tool kind is not read / search / think / fetch. A policy of "print" does not
+speak ACP: it runs print_argv (plus the model and effort flags the lane names) and
+the brief path as one prompt, the same shape as a print-mode lane. A policy of
+"unsupported" refuses to start: the server was measured completing edits without
+ever sending session/request_permission, so a kind filter would not be a read-only
+lane. --effort is forwarded only when the lane names an effort config or a print
+effort flag; otherwise it is ignored.
 """
 
 from __future__ import annotations
@@ -37,9 +41,17 @@ READ_ONLY_KINDS = {"read", "search", "think", "fetch"}
 
 # argv is appended to the executable. skip is appended on the write lane only.
 # model "set_model" tries session/set_model, then session/set_config_option id "model".
+# model "config" sets that option directly: the server has no session/set_model.
+# effort_config, when set, is the config id --effort is written to. effort_default
+# is that value when --effort is omitted. write_argv replaces argv on the write lane
+# (a flag that must sit between subcommands). read_only_mode / write_mode are
+# session/set_mode ids; read-only still rejects permission kinds outside read,
+# search, think, and fetch.
 # resume is the JSON-RPC method. read_only "kinds" filters permission requests;
-# "config" also sets read_only_config before the prompt. write_config is set on the
-# write lane so a relay leaves a read-only mode.
+# "config" also sets read_only_config before the prompt. "print" runs print_argv
+# instead of ACP (print_model_flag / print_effort_flag carry --model and --effort).
+# write_config is set on the write lane so a relay leaves a read-only mode.
+# "unsupported" exits 2 before launch; read_only_reason, when set, is the client_error text.
 LANES = {
     "agy": {
         "argv": ("acp",),
@@ -57,7 +69,66 @@ LANES = {
         "read_only_config": ("mode", "ask"),
         "write_config": ("mode", "agent"),
     },
+    "omp": {
+        "argv": ("acp",),
+        "skip": (),
+        "model": "config",
+        "effort_config": "thinking",
+        "resume": "session/load",
+        # ACP edit calls are not asked, and mode=plan writes a plan file then the
+        # requested file. Read-only falls back to the print lane that refuses mutations.
+        "read_only": "print",
+        "print_argv": ("-p", "--approval-mode", "always-ask"),
+        "print_model_flag": "--model",
+        "print_effort_flag": "--thinking",
+    },
+    "grok": {
+        "argv": ("agent", "stdio"),
+        # Without this flag every write tool is denied before a permission request
+        # ("tool not pre-approved") and the file does not appear. Ask mode still
+        # refuses writes when the flag is present, and the read-only lane omits it.
+        "write_argv": ("agent", "--always-approve", "stdio"),
+        "skip": (),
+        "model": "set_model",
+        "effort_config": "reasoning_effort",
+        "effort_default": "high",
+        "resume": "session/load",
+        "read_only": "mode",
+        "read_only_mode": "ask",
+        "write_mode": "default",
+    },
 }
+
+
+def prompt_pointer(brief: str) -> str:
+    return (f"Read the file {brief} -- it is your complete brief for this run. Follow every requirement "
+            "in it. When done, answer in the form its delivery section asks for; your final message IS the deliverable.")
+
+
+def run_print(lane: dict, args: argparse.Namespace, pointer: str) -> int:
+    """A declared print fallback. stdout is the log; .out is its last 400 lines."""
+    cmd = [args.exe, *lane["print_argv"]]
+    if args.model and lane.get("print_model_flag"):
+        cmd.extend([lane["print_model_flag"], args.model])
+    if args.effort and lane.get("print_effort_flag"):
+        cmd.extend([lane["print_effort_flag"], args.effort])
+    cmd.append(pointer)
+    # No ACP session exists on this path. Drop a stale id so a relay cannot resume
+    # some earlier ACP run under this name.
+    sid = Path(args.session_id_file)
+    if sid.exists():
+        sid.unlink()
+    proc = subprocess.Popen(cmd, cwd=args.cwd, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    lines: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        lines.append(line)
+    code = proc.wait()
+    Path(args.out).write_text("".join(lines[-400:]))
+    return code if code is not None else 1
 
 
 def main() -> int:
@@ -69,21 +140,24 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--session-id-file", required=True)
     ap.add_argument("--model")
-    ap.add_argument("--effort", help="accepted and ignored; these lanes carry effort in the model id")
+    ap.add_argument("--effort", help="forwarded when the lane names an effort config; ignored otherwise")
     ap.add_argument("--read-only", action="store_true")
     ap.add_argument("--resume", help="session id to load instead of creating a new session")
     args = ap.parse_args()
     lane = LANES[args.lane]
+    brief = Path(args.brief).resolve()
+    pointer = prompt_pointer(str(brief))
+    if args.read_only and lane["read_only"] == "print":
+        return run_print(lane, args, pointer)
     if args.read_only and lane["read_only"] == "unsupported":
         Path(args.out).write_text("")
-        print(json.dumps({"client_error": f"{args.lane} completes edits without session/request_permission; "
-                          "refusing --read-only rather than reporting a lane that cannot block writes"}), flush=True)
+        reason = lane.get("read_only_reason") or (
+            f"{args.lane} completes edits without session/request_permission; "
+            "refusing --read-only rather than reporting a lane that cannot block writes")
+        print(json.dumps({"client_error": reason}), flush=True)
         return 2
-
-    brief = Path(args.brief).resolve()
-    pointer = (f"Read the file {brief} -- it is your complete brief for this run. Follow every requirement "
-               "in it. When done, answer in the form its delivery section asks for; your final message IS the deliverable.")
-    cmd = [args.exe, *lane["argv"], *(lane["skip"] if not args.read_only else ())]
+    argv = lane["write_argv"] if not args.read_only and lane.get("write_argv") else lane["argv"]
+    cmd = [args.exe, *argv, *(lane["skip"] if not args.read_only else ())]
     proc = subprocess.Popen(cmd, cwd=args.cwd, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=sys.stderr, text=True, bufsize=1)
     replies: dict[int, dict] = {}
@@ -171,9 +245,18 @@ def main() -> int:
             except RuntimeError:
                 # Agents that expose the model as a config option instead of the models API.
                 call(4, "session/set_config_option", {"sessionId": session, "configId": "model", "value": args.model})
+        elif args.model and lane["model"] == "config":
+            call(3, "session/set_config_option", {"sessionId": session, "configId": "model", "value": args.model})
+        effort = args.effort or lane.get("effort_default")
+        if effort and lane.get("effort_config"):
+            call(7, "session/set_config_option",
+                 {"sessionId": session, "configId": lane["effort_config"], "value": effort})
         mode = lane.get("read_only_config") if args.read_only else lane.get("write_config")
         if mode:
             call(6, "session/set_config_option", {"sessionId": session, "configId": mode[0], "value": mode[1]})
+        mode_id = lane.get("read_only_mode") if args.read_only else lane.get("write_mode")
+        if mode_id:
+            call(8, "session/set_mode", {"sessionId": session, "modeId": mode_id})
         counting.set()
         result = call(5, "session/prompt", {"sessionId": session, "prompt": [{"type": "text", "text": pointer}]}, timeout=None)
         print(json.dumps({"stopReason": result.get("stopReason")}), flush=True)

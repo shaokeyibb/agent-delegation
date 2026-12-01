@@ -48,7 +48,7 @@ npx skills add shaokeyibb/agent-delegation -g -a claude-code -y
 | `AGENT_MODEL` | 所有通路共用的模型 id |
 | `AGENT_MODEL_<AGENT>` | 单条通路覆盖，例如 `AGENT_MODEL_CODEX`、`AGENT_MODEL_DEEPSEEK_HARNESS` |
 | `AGENT_CLI_<AGENT>` | 改指可执行文件（换个名字，或给绝对路径） |
-| `AGENT_EFFORT[_<AGENT>]` | 有这一档的 CLI 的推理档位（codex 的 effort、omp 的 `--thinking`、opencode 的 `--variant`、grok 的 `--reasoning-effort`） |
+| `AGENT_EFFORT[_<AGENT>]` | 有这一档的 CLI 的推理档位（codex 的 effort、omp 的配置项 `thinking`、opencode 的 `--variant`、grok 的配置项 `reasoning_effort`） |
 | `AGENT_RUNS` | 哨兵目录（默认 `<repo>/.agent-runs/<agent>/`） |
 | `AGENT_WATCH_INTERVAL` | 监视器轮询秒数（默认 20） |
 
@@ -63,10 +63,9 @@ PATH 上的目录里，所以装好了 `command -v` 也照样看不见 —— �
 ## 你的 agent 会学到什么
 
 **九条 CLI，一个接口。** `codex`、`cursor-agent`、`codebuddy`、`claude`、`omp`、`opencode`、
-`dsh`（DeepSeek Harness）、`grok`（Grok Build）、`agy`（Antigravity）之间的差异，弄错了会**静默失败** —— 只有两个是从 stdin 或
-文件收任务书的；`cursor` 和 `agy` 把任务书路径放进 ACP 的 `session/prompt`；其余的你要是把大段任务书当命令行参数传，它们会**立刻返回、退出码 0**；有一个
-只要 stdin 没关就永远挂着；有两个会让「只读」复核方大大方方地改你的代码树；还有一个**日志为空
-恰恰是跑成功的样子**，而不是死了。这个 Skill 把这些差异全部抹平，并且明确写下**每条通路到底
+`dsh`（DeepSeek Harness）、`grok`（Grok Build）、`agy`（Antigravity）之间的差异，弄错了会**静默失败** —— 只有 `codex` 从 stdin
+收任务书；`cursor`、`agy`、`omp` 和 `grok` 把任务书路径放进 ACP 的 `session/prompt`（`omp` 的只读通路是 print 回退）；其余的你要是把大段任务书当命令行参数传，它们会**立刻返回、退出码 0**；有一个
+只要 stdin 没关就永远挂着；还有一个会让「只读」复核方大大方方地改你的代码树。这个 Skill 把这些差异全部抹平，并且明确写下**每条通路到底
 保证了什么**。
 
 | `--agent` | CLI | 只读通路 | 可续跑 |
@@ -75,10 +74,10 @@ PATH 上的目录里，所以装好了 `command -v` 也照样看不见 —— �
 | `cursor` | `cursor-agent acp` | `mode=ask` —— 可以读和检索，不能写 | 是，`session/load` |
 | `codebuddy` | `codebuddy` | 需要审批，而没人能批 | 是 |
 | `claude` | `claude` | 需要审批，而没人能批 | 是 |
-| `omp` | `omp` | `write`、`bash`、`eval` 一律被拒 | 是 |
+| `omp` | 写入走 `omp acp`；只读是 `omp -p --approval-mode always-ask` | print `always-ask` —— write、bash、eval 被拒 | 是，`session/load`，仅限 ACP 写入会话 |
 | `opencode` | `opencode` | 改写类工具被移除并拒绝（`bash` 仍可跑） | 是 |
 | `deepseek-harness` | `dsh` | 沙箱 `read-only`，审批失败即拒 | 否 |
-| `grok` | Grok Build，`grok` | `plan` —— 写工具**和**退回 shell 这两条都被拒 | 是，会话 id 在派发时就铸好 |
+| `grok` | Grok Build，`grok agent stdio` | `session/set_mode` `ask` —— 写文件和写命令都被拒 | 是，`session/load` |
 | `agy` | `agy acp`（ACP 客户端） | 没有只读通路 —— 服务端不请示就改文件，所以 `--read-only` 以退出码 2 拒绝启动 | 是，`session/load` |
 
 **一份可以读、而不是只能信的哨兵。** 每次运行都写 `.before`（树快照）、`.log`、`.out`（交付物），
@@ -108,7 +107,8 @@ PATH 上的目录里，所以装好了 `command -v` 也照样看不见 —— �
   而且 rebase 保留 author date，时间戳看起来完全正常。
 - 在移动的主干上做 `reset --soft`，暂存区可能悄悄含进**反转别人提交**的改动，而且不会有任何红灯。
 - 静态门禁全绿和测试红完全可以共存，只要你是靠 grep import 来取消费面的。
-- `omp -p` **不加任何权限参数也照样写文件**，所以「不给写权限参数」派出去的复核方并不是只读的 ——
+- `omp` 的编辑**不发** `session/request_permission`，而 `mode=plan` 会先写一份计划文件再写目标文件，
+  所以只读通路是 print 回退 `omp -p --approval-mode always-ask`（write、bash、eval 被拒）——
   而 opencode 自带的 `plan` agent 对编辑是「询问」而不是「拒绝」，于是 `--auto` 会把它本该拦下的
   编辑一路放行。
 - `opencode run` 只要继承了一个打开的 stdin 就永不返回、不写 `.exit`、日志零字节 ——

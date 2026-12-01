@@ -73,7 +73,7 @@ fi
 [ -n "$MODEL" ] || { echo "no model: pass --model, or set AGENT_MODEL_$KEY / AGENT_MODEL" >&2; exit 2; }
 # ACP lanes are driven by scripts/acp_client.py. Per-CLI differences live in its table.
 case "$AGENT" in
-  agy|cursor) command -v python3 >/dev/null 2>&1 || { echo "$AGENT lane needs python3 on PATH (it runs scripts/acp_client.py)" >&2; exit 2; } ;;
+  agy|cursor|omp|grok) command -v python3 >/dev/null 2>&1 || { echo "$AGENT lane needs python3 on PATH (it runs scripts/acp_client.py)" >&2; exit 2; } ;;
 esac
 if [ -z "$EFFORT" ]; then eval "EFFORT=\${AGENT_EFFORT_${KEY}:-\${AGENT_EFFORT:-}}"; fi
 
@@ -140,29 +140,6 @@ if [ "$AGENT" = deepseek-harness ]; then
   printf -- "- id: settings\n  config:\n    path: %s\n    watch: false\n" "$RUN_SETTINGS" > "$RUN_PATCH"
 fi
 
-# --- grok: mint the session id at dispatch ------------------------------------
-# Every other lane learns its session id AFTERWARDS, by scraping the transcript. grok
-# accepts one up front (`-s <UUID>`, for a NEW conversation only), so the id is minted
-# here and written beside the sentinel. Two things follow:
-#   - the relay reads an exact address from a file instead of pattern-matching a log, so
-#     it cannot mis-read one and cannot degrade into a fresh session;
-#   - scraping would not have worked here anyway -- a grok run that SUCCEEDS leaves an
-#     empty .log (stderr carries errors only), so there is no transcript to scrape.
-# grok requires a valid, not-yet-used UUID; four sources, in order of availability.
-if [ "$AGENT" = grok ]; then
-  mint_uuid() {
-    if [ -r /proc/sys/kernel/random/uuid ]; then cat /proc/sys/kernel/random/uuid; return 0; fi
-    if command -v uuidgen >/dev/null 2>&1; then uuidgen | tr 'A-Z' 'a-z'; return 0; fi
-    if command -v python3 >/dev/null 2>&1; then python3 -c 'import uuid; print(uuid.uuid4())'; return 0; fi
-    # Last resort: assemble a v4 by hand. od is on every POSIX box; the literal `4` and
-    # `a` are the version and variant nibbles, which a random hex dump would not set.
-    h=$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')
-    [ ${#h} -eq 32 ] || return 1
-    printf '%s-%s-4%s-a%s-%s\n' "${h:0:8}" "${h:8:4}" "${h:13:3}" "${h:17:3}" "${h:20:12}"
-  }
-  GROK_SID=$(mint_uuid) || { echo "cannot mint a session UUID for grok (no /proc uuid, uuidgen, python3 or od)" >&2; exit 2; }
-fi
-
 # --- opencode: per-run read-only agent ----------------------------------------
 # opencode's own `plan` agent sets edits to ASK, and --auto approves anything not
 # explicitly DENIED -- so `--agent plan --auto` is a writing agent. The read-only lane
@@ -191,17 +168,6 @@ RUNNER="$TMP/agent-runner-$AGENT-$NAME.sh"
       if [ "$READ_ONLY" = 1 ]; then PERM=""; else PERM="--dangerously-skip-permissions"; fi
       echo "'$EXE' -p --model '$MODEL' $PERM '$POINTER' > '$LOG' 2>&1 < /dev/null"
       ;;
-    omp)
-      # Measured: `omp -p` WRITES FILES with no permission flag at all, so omitting one
-      # does not make a read-only lane. always-ask is what does: with no interactive UI
-      # every mutating tool comes back "requires approval but no interactive UI available"
-      # while the read tools keep working, and the run still exits 0.
-      if [ "$READ_ONLY" = 1 ]; then PERM="--approval-mode always-ask"; else PERM="--approval-mode yolo"; fi
-      THINK=""; [ -n "$EFFORT" ] && THINK="--thinking '$EFFORT'"
-      # Its own session directory, so the relay resumes by PATH instead of scraping a log.
-      echo "mkdir -p '$RUNS/$NAME.session'"
-      echo "'$EXE' -p --model '$MODEL' $PERM $THINK --session-dir '$RUNS/$NAME.session' '$POINTER' > '$LOG' 2>&1 < /dev/null"
-      ;;
     opencode)
       VARIANT=""; [ -n "$EFFORT" ] && VARIANT="--variant '$EFFORT'"
       if [ "$READ_ONLY" = 1 ]; then
@@ -225,37 +191,16 @@ RUNNER="$TMP/agent-runner-$AGENT-$NAME.sh"
       echo "export DSH_PERMISSION_MODE='$PM'"
       echo "'$EXE' --patch '$RUN_PATCH' --profile headless '$POINTER' > '$OUT' 2> '$LOG' < /dev/null"
       ;;
-    grok)
-      # --prompt-file reads the brief off disk, so the argv-size trap that ends a run
-      # instantly with a few-byte log and exit 0 does not apply -- no pointer indirection
-      # is needed and the brief never has to survive a shell.
-      #
-      # Read-only lane = --permission-mode plan, and it is the strongest of the eight.
-      # Measured: the write tool is refused, the model then TRIES THE SHELL to create the
-      # file anyway, and that is refused too -- the file did not appear. Read-only commands
-      # still run (`git log -1 --format=%s` returned the real subject), so a reviewer can
-      # still inspect and query. Contrast opencode, whose read-only lane stops at the tool
-      # boundary and leaves bash able to write through a redirect.
-      #
-      # Streams are split like dsh's: stdout is exactly the final answer (measured: 233
-      # bytes of report, no transcript noise) and stderr carries errors only. So .out is
-      # the deliverable with no tail heuristic, and an empty .out means nothing was
-      # produced. The flip side is in the SKILL: on grok a zero-byte .log is the NORMAL
-      # shape of a healthy run, so log growth cannot be used to judge liveness here.
-      if [ "$READ_ONLY" = 1 ]; then PERM=plan; else PERM=bypassPermissions; fi
-      # high, not medium: this lane is reserved for work that earns an expensive model.
-      # Valid levels are xhigh, high, medium, low -- and the CLI rejects anything else
-      # (exit 1) rather than silently falling back, so a typo fails at dispatch.
-      EFF=${EFFORT:-high}
-      echo "printf '%s' '$GROK_SID' > '$RUNS/$NAME.session-id'"
-      echo "'$EXE' -m '$MODEL' --reasoning-effort '$EFF' --permission-mode '$PERM' -s '$GROK_SID' --prompt-file '$BRIEF_ABS' --output-format plain > '$OUT' 2> '$LOG' < /dev/null"
-      ;;
-    agy|cursor)
+    agy|cursor|omp|grok)
       # ACP, not print mode. acp_client.py owns the per-CLI command, the skip-permissions
       # flag, the model switch and the read-only policy (its LANES table). The session id
       # is written to <run>.session-id the moment the session exists, so the relay reads a
       # file. stdout is the JSONL transcript (log growth = alive); .out is the assistant
-      # text after the last tool call. --effort is ignored: both lanes carry it in the model id.
+      # text after the last tool call. --effort is ignored for agy and cursor (it is carried
+      # in the model id). omp writes it to config id thinking on the ACP write lane; its
+      # read-only policy is the print fallback declared in LANES, not a branch here.
+      # grok writes it to config id reasoning_effort, and the client sends the lane's
+      # default when --effort is omitted.
       if [ "$READ_ONLY" = 1 ]; then RO="--read-only"; else RO=""; fi
       EFF_ARG=""; [ -n "$EFFORT" ] && EFF_ARG="--effort '$EFFORT'"
       echo "python3 '$SCRIPT_DIR/acp_client.py' --lane '$AGENT' --exe '$EXE' --cwd '$WT' --brief '$BRIEF_ABS' --model '$MODEL' $EFF_ARG $RO --out '$OUT' --session-id-file '$RUNS/$NAME.session-id' > '$LOG' 2>&1 < /dev/null"
@@ -264,11 +209,11 @@ RUNNER="$TMP/agent-runner-$AGENT-$NAME.sh"
   echo "code=\$?"
   case "$AGENT" in
     codex) : ;;  # codex writes .out itself via -o
-    deepseek-harness|grok|agy|cursor)
+    deepseek-harness|grok|agy|cursor|omp)
       # A dsh run with no assistant message still prints one empty line, and a one-byte
       # .out is not "missing" to anything reading it. Normalise it back to empty so the
-      # monitor's MISSING signal keeps meaning what it says. grok shares the split-stream
-      # shape, so it gets the same guard: a lone newline must not pass for a deliverable.
+      # monitor's MISSING signal keeps meaning what it says. The ACP lanes share that
+      # guard: a lone newline must not pass for a deliverable.
       echo "[ -s '$OUT' ] && [ -z \"\$(tr -d '[:space:]' < '$OUT')\" ] && : > '$OUT'" ;;
     *) echo "[ -f '$LOG' ] && tail -n 400 '$LOG' > '$OUT'" ;;
   esac
@@ -283,6 +228,3 @@ echo "preflight ok: $WT"
 if [ "$READ_ONLY" = 1 ]; then MODE_LABEL=readonly; else MODE_LABEL=write; fi
 echo "$NAME PID=$PID agent=$AGENT worktree=$(basename "$WT") model=$MODEL mode=$MODE_LABEL"
 echo "sentinel: $RUNS/$NAME.{log,out,before,exit}"
-# Printed so the relay address is visible without opening a file, and as the reminder
-# that on this lane a 0-byte .log is the healthy shape -- not a dead run.
-[ "$AGENT" = grok ] && echo "grok: session=$GROK_SID (in $NAME.session-id) | .out is the deliverable, a 0-byte .log is NORMAL on success"

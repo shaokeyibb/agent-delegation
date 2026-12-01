@@ -14,13 +14,8 @@
 # One CLI has no resume lane and says so rather than degrading: `dsh --profile headless`,
 # which is one task per process by construction.
 #
-# `cursor` and `agy` resume over ACP: the dispatch wrote the session id to
-# <run>.session-id and the client calls session/load. Nothing is scraped.
-#
-# `grok` is the one lane where nothing is scraped: the dispatch MINTED its session UUID
-# (`-s`) and wrote it to <run>.session-id, so the address is read from a file. That also
-# makes it the only lane where relay is possible at all without a transcript -- a grok run
-# that succeeded leaves an empty .log, so there would be nothing to pattern-match.
+# `cursor`, `agy`, `omp`, and `grok` resume over ACP: the dispatch wrote the session id
+# to <run>.session-id and the client calls session/load. Nothing is scraped.
 set -uo pipefail
 
 AGENT= FROM= NAME= WORKTREE= BRIEF= MODEL= EFFORT=
@@ -71,11 +66,7 @@ BRIEF_ABS=$(cd "$(dirname "$BRIEF")" && pwd -P)/$(basename "$BRIEF")
 
 RUNS="${AGENT_RUNS:-$MAIN/.agent-runs/$AGENT}"
 FROM_LOG="$RUNS/$FROM.log"
-# grok is exempt: it records the session in <run>.session-id and a run that succeeded
-# leaves an empty transcript, so there is no log to require.
-if [ "$AGENT" != grok ]; then
-  [ -f "$FROM_LOG" ] || { echo "no transcript for the previous run: $FROM_LOG" >&2; exit 2; }
-fi
+[ -f "$FROM_LOG" ] || { echo "no transcript for the previous run: $FROM_LOG" >&2; exit 2; }
 
 mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }  # GNU first: on Linux `stat -f` succeeds but reports the filesystem
 
@@ -83,20 +74,13 @@ mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }  # GNU f
 # Five shapes, none of them interchangeable, each failing loudly when it comes up empty.
 SID= SESSION_FILE=
 case "$AGENT" in
-  grok|agy|cursor)
-    # The id is already on disk: grok minted it at dispatch, the ACP lanes wrote it when
-    # the session was created. This is a read, not a search, so no pattern can be
-    # mis-applied and no "newest session" heuristic can pick the wrong thread.
+  grok|agy|cursor|omp)
+    # The id is already on disk: the ACP client wrote it when the session was created.
+    # This is a read, not a search, so no pattern can be mis-applied and no "newest
+    # session" heuristic can pick the wrong thread.
     SIDF="$RUNS/$FROM.session-id"
     SID=$(tr -d '[:space:]' < "$SIDF" 2>/dev/null || true)
     [ -n "$SID" ] || { echo "relay FAILED: no session id at $SIDF -- was '$FROM' dispatched by this skill's dispatch script? refusing to degrade into a fresh session (that discards the entire reason to relay)" >&2; exit 1; }
-    ;;
-  omp)
-    # The dispatch gave the run its own --session-dir, so the session is a PATH on disk
-    # and `omp -r <path>` takes it directly. Nothing is scraped, so nothing can be misread.
-    SDIR="$RUNS/$FROM.session"
-    SESSION_FILE=$(ls -t "$SDIR"/*.jsonl 2>/dev/null | head -1 || true)
-    [ -n "$SESSION_FILE" ] || { echo "relay FAILED: no session file under $SDIR -- refusing to degrade into a fresh session (that discards the entire reason to relay)" >&2; exit 1; }
     ;;
   opencode)
     # opencode keeps its own session index. Ask it, filtered to this worktree and to
@@ -151,40 +135,29 @@ RUNNER="$TMP/agent-relay-$AGENT-$NAME.sh"
       echo "'$EXE' -p --output-format text --model '$MODEL' -y --permission-mode bypassPermissions --resume '$SID' '$POINTER' > '$LOG' 2>&1 < /dev/null" ;;
     claude)
       echo "'$EXE' -p --model '$MODEL' --dangerously-skip-permissions -r '$SID' '$POINTER' > '$LOG' 2>&1 < /dev/null" ;;
-    omp)
-      THINK=""; [ -n "$EFFORT" ] && THINK="--thinking '$EFFORT'"
-      # Same session directory as the run being relayed: the follow-up belongs to that thread.
-      echo "'$EXE' -p --model '$MODEL' --approval-mode yolo $THINK --session-dir '$RUNS/$FROM.session' -r '$SESSION_FILE' '$POINTER' > '$LOG' 2>&1 < /dev/null" ;;
     opencode)
       VARIANT=""; [ -n "$EFFORT" ] && VARIANT="--variant '$EFFORT'"
       echo "'$EXE' run --model '$MODEL' --auto --session '$SID' $VARIANT '$POINTER' > '$LOG' 2>&1 < /dev/null" ;;
-    grok)
-      # -r resumes IN PLACE and keeps the original session id (only --fork-session would
-      # mint a new one), so the follow-up stays in the same thread and the id is carried
-      # forward unchanged. --prompt-file again, for the same reason as in dispatch.
-      # The relayed run gets write access: that is the point of relaying a reviewer into
-      # its own findings, and it stays sound because the review was harvested first.
-      EFF=${EFFORT:-high}
-      echo "printf '%s' '$SID' > '$RUNS/$NAME.session-id'"
-      echo "'$EXE' -m '$MODEL' --reasoning-effort '$EFF' --permission-mode bypassPermissions -r '$SID' --prompt-file '$BRIEF_ABS' --output-format plain > '$OUT' 2> '$LOG' < /dev/null" ;;
-    agy|cursor)
+    agy|cursor|omp|grok)
       # session/load continues the same ACP session; the client writes the id again so the
       # follow-up can itself be relayed. Write lane: the client turns the lane's write
-      # config back on (cursor leaves ask mode).
+      # config back on (cursor leaves ask mode). omp has no read-only mode to leave.
+      # grok's write lane sets session/set_mode back to default, leaving ask.
       SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
-      echo "python3 '$SCRIPT_DIR/acp_client.py' --lane '$AGENT' --exe '$EXE' --cwd '$WT' --brief '$BRIEF_ABS' --model '$MODEL' --resume '$SID' --out '$OUT' --session-id-file '$RUNS/$NAME.session-id' > '$LOG' 2>&1 < /dev/null" ;;
+      EFF_ARG=""; [ -n "$EFFORT" ] && EFF_ARG="--effort '$EFFORT'"
+      echo "python3 '$SCRIPT_DIR/acp_client.py' --lane '$AGENT' --exe '$EXE' --cwd '$WT' --brief '$BRIEF_ABS' --model '$MODEL' $EFF_ARG --resume '$SID' --out '$OUT' --session-id-file '$RUNS/$NAME.session-id' > '$LOG' 2>&1 < /dev/null" ;;
   esac
   echo "code=\$?"
-  # codex writes .out itself (-o); grok's stdout IS .out and must not be overwritten by a
-  # tail of its (empty) stderr -- that would turn every successful run into result=MISSING.
+  # codex writes .out itself (-o); the ACP client writes it too. A tail of the JSONL
+  # transcript would replace the deliverable.
   case "$AGENT" in
-    codex|grok|agy|cursor) : ;;
+    codex|grok|agy|cursor|omp) : ;;
     *) echo "[ -f '$LOG' ] && tail -n 400 '$LOG' > '$OUT'" ;;
   esac
-  # Only on the split-stream lane: there .out is the agent's own stdout, and a lone
-  # newline would read as a deliverable. On the tail-of-transcript lanes .out is assembled
-  # here, so leave their behaviour exactly as it was.
-  [ "$AGENT" = grok ] && echo "[ -s '$OUT' ] && [ -z \"\$(tr -d '[:space:]' < '$OUT')\" ] && : > '$OUT'"
+  # ACP .out is the assistant text. A lone newline must not pass for a deliverable.
+  case "$AGENT" in
+    grok|agy|cursor|omp) echo "[ -s '$OUT' ] && [ -z \"\$(tr -d '[:space:]' < '$OUT')\" ] && : > '$OUT'" ;;
+  esac
   echo "printf '%s' \"\$code\" > '$EXITF'"
 } > "$RUNNER"
 chmod +x "$RUNNER"
