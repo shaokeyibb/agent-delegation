@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
 """Drive one turn of an ACP (Agent Client Protocol) agent from a brief file, headless.
 
-Used by the `agy` lane: Antigravity's CLI exposes a stdio JSON-RPC server (`agy acp`),
-and a structured protocol beats screen-scraping a print mode -- the session id, the
-model switch, every tool call and the final message all arrive as typed messages.
-
-    acp_client.py --agent-cmd "agy acp --dangerously-skip-permissions" --cwd <worktree>
+    acp_client.py --lane <agy|cursor> --exe <binary> --cwd <worktree>
                   --brief <file> --out <run>.out --session-id-file <run>.session-id
-                  [--model <id>] [--read-only] [--resume <session id>]
+                  [--model <id>] [--effort <level>] [--read-only] [--resume <session id>]
 
 stdout  one JSON line per `session/update` (the transcript; dispatch redirects it to .log,
         so log growth keeps meaning "alive")
@@ -16,21 +12,22 @@ stdout  one JSON line per `session/update` (the transcript; dispatch redirects i
 exit    0 = the turn ended normally (stopReason end_turn); 1 = any other stop reason;
         2 = protocol or setup failure (no session, model switch refused, agent died)
 
-Permissions: the write lane starts the agent with its own skip-permissions flag and this
-client approves anything it is still asked. The read-only lane starts the agent WITHOUT
-that flag and approves only tool calls whose ACP kind is read / search / think / fetch;
-edit, delete, move, execute and other are rejected. A reviewer on this lane therefore
-cannot run shell commands either -- that is the price of not being able to tell a
-read-only command from a writing one.
+Per-CLI differences (startup args, the permission-skip flag, how the model is selected,
+how a session is resumed, what the read-only lane does) live in LANES. The shell passes
+--lane and does not branch on them.
 
-The client advertises no fs or terminal capability: the agent uses its own tools.
+The write lane starts the agent with its skip flag when it has one, and this client
+approves anything it is still asked. A read-only policy of "config" sets the config
+option named in the table before the prompt and still refuses any permission request
+whose tool kind is not read / search / think / fetch. A policy of "unsupported" refuses
+to start: the server was measured completing edits without ever sending
+session/request_permission, so a kind filter would not be a read-only lane.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import shlex
 import subprocess
 import sys
 import threading
@@ -38,23 +35,56 @@ from pathlib import Path
 
 READ_ONLY_KINDS = {"read", "search", "think", "fetch"}
 
+# argv is appended to the executable. skip is appended on the write lane only.
+# model "set_model" tries session/set_model, then session/set_config_option id "model".
+# resume is the JSON-RPC method. read_only "kinds" filters permission requests;
+# "config" also sets read_only_config before the prompt. write_config is set on the
+# write lane so a relay leaves a read-only mode.
+LANES = {
+    "agy": {
+        "argv": ("acp",),
+        "skip": ("--dangerously-skip-permissions",),
+        "model": "set_model",
+        "resume": "session/load",
+        "read_only": "unsupported",
+    },
+    "cursor": {
+        "argv": ("acp",),
+        "skip": (),
+        "model": "set_model",
+        "resume": "session/load",
+        "read_only": "config",
+        "read_only_config": ("mode", "ask"),
+        "write_config": ("mode", "agent"),
+    },
+}
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--agent-cmd", required=True, help="command that starts the ACP server on stdio")
+    ap.add_argument("--lane", required=True, choices=sorted(LANES))
+    ap.add_argument("--exe", required=True, help="agent executable, already resolved by the shell")
     ap.add_argument("--cwd", required=True)
     ap.add_argument("--brief", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--session-id-file", required=True)
     ap.add_argument("--model")
+    ap.add_argument("--effort", help="accepted and ignored; these lanes carry effort in the model id")
     ap.add_argument("--read-only", action="store_true")
     ap.add_argument("--resume", help="session id to load instead of creating a new session")
     args = ap.parse_args()
+    lane = LANES[args.lane]
+    if args.read_only and lane["read_only"] == "unsupported":
+        Path(args.out).write_text("")
+        print(json.dumps({"client_error": f"{args.lane} completes edits without session/request_permission; "
+                          "refusing --read-only rather than reporting a lane that cannot block writes"}), flush=True)
+        return 2
 
     brief = Path(args.brief).resolve()
     pointer = (f"Read the file {brief} -- it is your complete brief for this run. Follow every requirement "
                "in it. When done, answer in the form its delivery section asks for; your final message IS the deliverable.")
-    proc = subprocess.Popen(shlex.split(args.agent_cmd), cwd=args.cwd, stdin=subprocess.PIPE,
+    cmd = [args.exe, *lane["argv"], *(lane["skip"] if not args.read_only else ())]
+    proc = subprocess.Popen(cmd, cwd=args.cwd, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=sys.stderr, text=True, bufsize=1)
     replies: dict[int, dict] = {}
     waiting: dict[int, threading.Event] = {}
@@ -126,21 +156,24 @@ def main() -> int:
         call(1, "initialize", {"protocolVersion": 1,
                                "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
         if args.resume:
-            call(2, "session/load", {"sessionId": args.resume, "cwd": args.cwd, "mcpServers": []}, timeout=600)
-            session, offered = args.resume, None
+            created = call(2, lane["resume"], {"sessionId": args.resume, "cwd": args.cwd, "mcpServers": []}, timeout=600)
+            session = created.get("sessionId") or args.resume
         else:
             created = call(2, "session/new", {"cwd": args.cwd, "mcpServers": []})
-            session, offered = created["sessionId"], created
+            session = created["sessionId"]
         Path(args.session_id_file).write_text(session)
-        if args.model:
-            models = [m.get("modelId") for m in ((offered or {}).get("models") or {}).get("availableModels", [])]
-            if offered is not None and models and args.model not in models:
+        if args.model and lane["model"] == "set_model":
+            models = [m.get("modelId") for m in ((created or {}).get("models") or {}).get("availableModels", [])]
+            if models and args.model not in models:
                 raise RuntimeError(f"model {args.model!r} is not offered; available: {', '.join(models)}")
             try:
                 call(3, "session/set_model", {"sessionId": session, "modelId": args.model})
             except RuntimeError:
                 # Agents that expose the model as a config option instead of the models API.
                 call(4, "session/set_config_option", {"sessionId": session, "configId": "model", "value": args.model})
+        mode = lane.get("read_only_config") if args.read_only else lane.get("write_config")
+        if mode:
+            call(6, "session/set_config_option", {"sessionId": session, "configId": mode[0], "value": mode[1]})
         counting.set()
         result = call(5, "session/prompt", {"sessionId": session, "prompt": [{"type": "text", "text": pointer}]}, timeout=None)
         print(json.dumps({"stopReason": result.get("stopReason")}), flush=True)

@@ -173,14 +173,6 @@ switch ($Agent) {
         $lines += "`$p | & '$exe' @a *> '$log'"
         $lines += "`$code = `$LASTEXITCODE"
     }
-    'cursor' {
-        # Workspace Trust is required even for the read-only plan lane; --trust grants no exec.
-        $mode = if ($ReadOnly) { "@('--plan','--trust')" } else { "@('--force')" }
-        $lines += "`$prompt = [IO.File]::ReadAllText('$pointerFile')"
-        $lines += "`$a = @('-p','--output-format','text','--model','$Model') + $mode"
-        $lines += "`$null | & '$exe' @a `$prompt *> '$log'"
-        $lines += "`$code = `$LASTEXITCODE"
-    }
     'codebuddy' {
         # -y alone is not enough: its own help says HIGH/CRITICAL still prompt, and under -p
         # there is nobody to answer, so those operations are silently denied and the run looks
@@ -255,14 +247,14 @@ switch ($Agent) {
         $lines += "`$null | & '$exe' @a > '$out' 2> '$log'"
         $lines += "`$code = `$LASTEXITCODE"
     }
-    'agy' {
-        # ACP, not print mode -- see dispatch.sh for the full reasoning. acp_client.py drives
-        # one turn of `agy acp`, writes the session id, the JSONL transcript (stdout) and .out.
-        if (-not (Get-Command python3 -ErrorAction SilentlyContinue) -and -not (Get-Command python -ErrorAction SilentlyContinue)) { throw "agy lane needs python on PATH (it runs scripts/acp_client.py)" }
+    { $_ -in @('agy','cursor') } {
+        # ACP, not print mode. Per-CLI command, skip flag, model switch and read-only policy
+        # live in acp_client.py. The client writes the session id, the JSONL transcript and .out.
+        if (-not (Get-Command python3 -ErrorAction SilentlyContinue) -and -not (Get-Command python -ErrorAction SilentlyContinue)) { throw "$Agent lane needs python on PATH (it runs scripts/acp_client.py)" }
         $py = if (Get-Command python3 -ErrorAction SilentlyContinue) { 'python3' } else { 'python' }
-        $agentCmd = if ($ReadOnly) { "$exe acp" } else { "$exe acp --dangerously-skip-permissions" }
         $ro = if ($ReadOnly) { ",'--read-only'" } else { '' }
-        $lines += "`$a = @('$PSScriptRoot/acp_client.py','--agent-cmd','$agentCmd','--cwd','$wt','--brief','$briefPath','--model','$Model','--out','$out','--session-id-file','$sidFile'$ro)"
+        $eff = if ($Effort) { ",'--effort','$Effort'" } else { '' }
+        $lines += "`$a = @('$PSScriptRoot/acp_client.py','--lane','$Agent','--exe','$exe','--cwd','$wt','--brief','$briefPath','--model','$Model','--out','$out','--session-id-file','$sidFile'$ro$eff)"
         $lines += "`$null | & '$py' @a *> '$log'"
         $lines += "`$code = `$LASTEXITCODE"
     }
@@ -280,7 +272,7 @@ switch ($Agent) {
 }
 # codex writes .out itself via -o and dsh writes it as stdout; the others get it from the
 # tail of the transcript.
-if ($Agent -in @('deepseek-harness','grok','agy')) {
+if ($Agent -in @('deepseek-harness','grok','agy','cursor')) {
     # A dsh run with no assistant message still prints one empty line, and a one-byte .out
     # is not "missing" to anything reading it. Normalise it back to empty so the monitor's
     # MISSING signal keeps meaning what it says. grok shares the split-stream shape, so it

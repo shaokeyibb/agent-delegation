@@ -63,8 +63,8 @@ PATH 上的目录里，所以装好了 `command -v` 也照样看不见 —— �
 ## 你的 agent 会学到什么
 
 **九条 CLI，一个接口。** `codex`、`cursor-agent`、`codebuddy`、`claude`、`omp`、`opencode`、
-`dsh`（DeepSeek Harness）、`grok`、`agy`（Antigravity，走 ACP）之间的差异，弄错了会**静默失败** —— 只有两个是从 stdin 或
-文件收任务书的；其余的你要是把大段任务书当命令行参数传，它们会**立刻返回、退出码 0**；有一个
+`dsh`（DeepSeek Harness）、`grok`（Grok Build）、`agy`（Antigravity）之间的差异，弄错了会**静默失败** —— 只有两个是从 stdin 或
+文件收任务书的；`cursor` 和 `agy` 把任务书路径放进 ACP 的 `session/prompt`；其余的你要是把大段任务书当命令行参数传，它们会**立刻返回、退出码 0**；有一个
 只要 stdin 没关就永远挂着；有两个会让「只读」复核方大大方方地改你的代码树；还有一个**日志为空
 恰恰是跑成功的样子**，而不是死了。这个 Skill 把这些差异全部抹平，并且明确写下**每条通路到底
 保证了什么**。
@@ -72,14 +72,14 @@ PATH 上的目录里，所以装好了 `command -v` 也照样看不见 —— �
 | `--agent` | CLI | 只读通路 | 可续跑 |
 |---|---|---|---|
 | `codex` | `codex` | 自带沙箱 —— 写在 OS 层被挡 | 是 |
-| `cursor` | `cursor-agent` | `--plan` —— 只规划，不执行 | 是，按 worktree 路径找到会话 |
+| `cursor` | `cursor-agent acp` | `mode=ask` —— 可以读和检索，不能写 | 是，`session/load` |
 | `codebuddy` | `codebuddy` | 需要审批，而没人能批 | 是 |
 | `claude` | `claude` | 需要审批，而没人能批 | 是 |
 | `omp` | `omp` | `write`、`bash`、`eval` 一律被拒 | 是 |
 | `opencode` | `opencode` | 改写类工具被移除并拒绝（`bash` 仍可跑） | 是 |
 | `deepseek-harness` | `dsh` | 沙箱 `read-only`，审批失败即拒 | 否 |
-| `grok` | `grok` | `plan` —— 写工具**和**退回 shell 这两条都被拒 | 是，会话 id 在派发时就铸好 |
-| `agy` | `agy acp`（ACP 客户端） | 只批准读取、检索、思考、抓取类工具调用 | 是，`session/load` |
+| `grok` | Grok Build，`grok` | `plan` —— 写工具**和**退回 shell 这两条都被拒 | 是，会话 id 在派发时就铸好 |
+| `agy` | `agy acp`（ACP 客户端） | 没有只读通路 —— 服务端不请示就改文件，所以 `--read-only` 以退出码 2 拒绝启动 | 是，`session/load` |
 
 **一份可以读、而不是只能信的哨兵。** 每次运行都写 `.before`（树快照）、`.log`、`.out`（交付物），
 以及 `.exit` —— 它**最后**才写，所以它的存在本身就是完成信号。`.out` 为空就是失败，

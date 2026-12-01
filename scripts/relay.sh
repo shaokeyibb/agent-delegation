@@ -14,10 +14,8 @@
 # One CLI has no resume lane and says so rather than degrading: `dsh --profile headless`,
 # which is one task per process by construction.
 #
-# `cursor-agent` resumes with `--resume <chatId>`. It keeps each chat under
-# ~/.cursor/chats/<md5 of the workspace path>/<chatId>/, so the relay reads the worktree's
-# own chat directory and takes the newest chat created since the previous run's dispatch
-# -- no transcript scrape (cursor's -p text transcript carries no id).
+# `cursor` and `agy` resume over ACP: the dispatch wrote the session id to
+# <run>.session-id and the client calls session/load. Nothing is scraped.
 #
 # `grok` is the one lane where nothing is scraped: the dispatch MINTED its session UUID
 # (`-s`) and wrote it to <run>.session-id, so the address is read from a file. That also
@@ -73,10 +71,9 @@ BRIEF_ABS=$(cd "$(dirname "$BRIEF")" && pwd -P)/$(basename "$BRIEF")
 
 RUNS="${AGENT_RUNS:-$MAIN/.agent-runs/$AGENT}"
 FROM_LOG="$RUNS/$FROM.log"
-# grok and cursor are exempt: grok records the session in <run>.session-id and a run that
-# succeeded leaves an empty transcript; cursor's session is found from its own chat
-# directory, and a run that was stopped early may have left no transcript at all.
-if [ "$AGENT" != grok ] && [ "$AGENT" != cursor ]; then
+# grok is exempt: it records the session in <run>.session-id and a run that succeeded
+# leaves an empty transcript, so there is no log to require.
+if [ "$AGENT" != grok ]; then
   [ -f "$FROM_LOG" ] || { echo "no transcript for the previous run: $FROM_LOG" >&2; exit 2; }
 fi
 
@@ -86,30 +83,13 @@ mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }  # GNU f
 # Five shapes, none of them interchangeable, each failing loudly when it comes up empty.
 SID= SESSION_FILE=
 case "$AGENT" in
-  grok|agy)
-    # The dispatch minted the UUID and wrote it down, so this is a read, not a search:
-    # no pattern can be mis-applied and no "newest session" heuristic can pick the wrong
-    # thread. It is also the only thing that CAN work here -- a successful grok run leaves
-    # an empty .log, so there is no transcript to scrape a session id out of.
+  grok|agy|cursor)
+    # The id is already on disk: grok minted it at dispatch, the ACP lanes wrote it when
+    # the session was created. This is a read, not a search, so no pattern can be
+    # mis-applied and no "newest session" heuristic can pick the wrong thread.
     SIDF="$RUNS/$FROM.session-id"
     SID=$(tr -d '[:space:]' < "$SIDF" 2>/dev/null || true)
     [ -n "$SID" ] || { echo "relay FAILED: no session id at $SIDF -- was '$FROM' dispatched by this skill's dispatch script? refusing to degrade into a fresh session (that discards the entire reason to relay)" >&2; exit 1; }
-    ;;
-  cursor)
-    # cursor-agent files every chat under ~/.cursor/chats/<md5(workspace path)>/<chatId>/.
-    # The worktree path IS the key, so this cannot pick up another worktree's chat; within
-    # it, take the newest chat created no earlier than the previous run's dispatch.
-    SINCE=$(mtime "$RUNS/$FROM.before" 2>/dev/null || echo 0)
-    # A later run in the same worktree (e.g. a reviewer) files its own chat there too, so "newest
-    # since dispatch" can pick the wrong one. Take the chat CREATED during the previous run:
-    # birth time in [dispatch-60s, that run's .exit], earliest first. Birth time where the
-    # filesystem records it, else mtime.
-    UNTIL=$(mtime "$RUNS/$FROM.exit" 2>/dev/null || date +%s)
-    born() { local b; b=$(stat -c %W "$1" 2>/dev/null || stat -f %B "$1" 2>/dev/null); [ -n "$b" ] && [ "$b" != 0 ] && [ "$b" != - ] && echo "$b" || mtime "$1"; }
-    HASH=$(printf '%s' "$WT" | { md5sum 2>/dev/null || md5 -q; } | cut -c1-32)
-    CDIR="${CURSOR_CHATS_DIR:-$HOME/.cursor/chats}/$HASH"
-    SID=$(for c in "$CDIR"/*/; do [ -d "$c" ] || continue; t=$(born "$c"); [ "$t" -ge $((SINCE - 60)) ] && [ "$t" -le "$UNTIL" ] && echo "$t $(basename "$c")"; done | sort -n | head -1 | cut -d' ' -f2)
-    [ -n "$SID" ] || { echo "relay FAILED: no cursor chat under $CDIR since run '$FROM' started -- refusing to degrade into a fresh session (that discards the entire reason to relay)" >&2; exit 1; }
     ;;
   omp)
     # The dispatch gave the run its own --session-dir, so the session is a PATH on disk
@@ -167,9 +147,6 @@ RUNNER="$TMP/agent-relay-$AGENT-$NAME.sh"
     codex)
       EFF=${EFFORT:-medium}
       echo "'$EXE' exec resume '$SID' -m '$MODEL' -c model_reasoning_effort='\"$EFF\"' --dangerously-bypass-approvals-and-sandbox -o '$OUT' - < '$BRIEF_ABS' > '$LOG' 2>&1" ;;
-    cursor)
-      # Same write lane as dispatch (--force); --resume continues the chat in place.
-      echo "'$EXE' -p --output-format text --model '$MODEL' --force --resume '$SID' '$POINTER' > '$LOG' 2>&1 < /dev/null" ;;
     codebuddy)
       echo "'$EXE' -p --output-format text --model '$MODEL' -y --permission-mode bypassPermissions --resume '$SID' '$POINTER' > '$LOG' 2>&1 < /dev/null" ;;
     claude)
@@ -190,17 +167,18 @@ RUNNER="$TMP/agent-relay-$AGENT-$NAME.sh"
       EFF=${EFFORT:-high}
       echo "printf '%s' '$SID' > '$RUNS/$NAME.session-id'"
       echo "'$EXE' -m '$MODEL' --reasoning-effort '$EFF' --permission-mode bypassPermissions -r '$SID' --prompt-file '$BRIEF_ABS' --output-format plain > '$OUT' 2> '$LOG' < /dev/null" ;;
-    agy)
+    agy|cursor)
       # session/load continues the same ACP session; the client writes the id again so the
-      # follow-up can itself be relayed. Write lane, for the same reason as grok above.
+      # follow-up can itself be relayed. Write lane: the client turns the lane's write
+      # config back on (cursor leaves ask mode).
       SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
-      echo "python3 '$SCRIPT_DIR/acp_client.py' --agent-cmd \"'$EXE' acp --dangerously-skip-permissions\" --cwd '$WT' --brief '$BRIEF_ABS' --model '$MODEL' --resume '$SID' --out '$OUT' --session-id-file '$RUNS/$NAME.session-id' > '$LOG' 2>&1 < /dev/null" ;;
+      echo "python3 '$SCRIPT_DIR/acp_client.py' --lane '$AGENT' --exe '$EXE' --cwd '$WT' --brief '$BRIEF_ABS' --model '$MODEL' --resume '$SID' --out '$OUT' --session-id-file '$RUNS/$NAME.session-id' > '$LOG' 2>&1 < /dev/null" ;;
   esac
   echo "code=\$?"
   # codex writes .out itself (-o); grok's stdout IS .out and must not be overwritten by a
   # tail of its (empty) stderr -- that would turn every successful run into result=MISSING.
   case "$AGENT" in
-    codex|grok|agy) : ;;
+    codex|grok|agy|cursor) : ;;
     *) echo "[ -f '$LOG' ] && tail -n 400 '$LOG' > '$OUT'" ;;
   esac
   # Only on the split-stream lane: there .out is the agent's own stdout, and a lone

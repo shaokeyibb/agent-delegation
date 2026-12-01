@@ -71,8 +71,8 @@ path or process handling.
 ## What your agent learns
 
 **Nine CLIs, one interface.** `codex`, `cursor-agent`, `codebuddy`, `claude`, `omp`,
-`opencode`, `dsh` (DeepSeek Harness), `grok`, and `agy` (Antigravity, over ACP) differ in ways that fail *silently* if you
-get them wrong — only two take the brief off stdin or a file, the rest return instantly with
+`opencode`, `dsh` (DeepSeek Harness), `grok` (Grok Build), and `agy` (Antigravity) differ in ways that fail *silently* if you
+get them wrong — only two take the brief off stdin or a file, `cursor` and `agy` take its path over ACP, and the others return instantly with
 exit code 0 if you pass a large brief as an argument, one hangs forever on an inherited
 stdin, two of them will happily let a "read-only" reviewer write to your tree, and on one a
 zero-byte log is the shape of *success* rather than of a dead run. The skill normalises all
@@ -81,14 +81,14 @@ of it, and writes down which lane guarantees what.
 | `--agent` | CLI | read-only lane | resume |
 |---|---|---|---|
 | `codex` | `codex` | its own sandbox — writes blocked at the OS | yes |
-| `cursor` | `cursor-agent` | `--plan` — planning only, no execution | yes, chat found by worktree path |
+| `cursor` | `cursor-agent acp` | `mode=ask` — reads and searches, no writes | yes, `session/load` |
 | `codebuddy` | `codebuddy` | approvals nobody can grant | yes |
 | `claude` | `claude` | approvals nobody can grant | yes |
 | `omp` | `omp` | `write`, `bash` and `eval` all refused | yes |
 | `opencode` | `opencode` | mutating tools removed and denied (`bash` still runs) | yes |
 | `deepseek-harness` | `dsh` | sandbox `read-only`, approvals fail closed | no |
-| `grok` | `grok` | `plan` — write tool *and* shell fallback both refused | yes, id minted at dispatch |
-| `agy` | `agy acp` (ACP client) | only read / search / think / fetch tool calls approved | yes, `session/load` |
+| `grok` | Grok Build, `grok` | `plan` — write tool *and* shell fallback both refused | yes, id minted at dispatch |
+| `agy` | `agy acp` (ACP client) | no read-only lane — the server edits without asking, so `--read-only` exits 2 | yes, `session/load` |
 
 **A sentinel it can read instead of trusting.** Every run writes `.before` (tree snapshot),
 `.log`, `.out` (the deliverable), and `.exit` — written *last*, so its existence is the

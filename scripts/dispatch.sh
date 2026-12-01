@@ -71,8 +71,10 @@ if [ -z "$MODEL" ]; then
   eval "MODEL=\${AGENT_MODEL_${KEY}:-\${AGENT_MODEL:-}}"
 fi
 [ -n "$MODEL" ] || { echo "no model: pass --model, or set AGENT_MODEL_$KEY / AGENT_MODEL" >&2; exit 2; }
-# The agy lane is driven over ACP by a Python client shipped with this skill.
-[ "$AGENT" != agy ] || command -v python3 >/dev/null 2>&1 || { echo "agy lane needs python3 on PATH (it runs scripts/acp_client.py)" >&2; exit 2; }
+# ACP lanes are driven by scripts/acp_client.py. Per-CLI differences live in its table.
+case "$AGENT" in
+  agy|cursor) command -v python3 >/dev/null 2>&1 || { echo "$AGENT lane needs python3 on PATH (it runs scripts/acp_client.py)" >&2; exit 2; } ;;
+esac
 if [ -z "$EFFORT" ]; then eval "EFFORT=\${AGENT_EFFORT_${KEY}:-\${AGENT_EFFORT:-}}"; fi
 
 # --- preflight ---------------------------------------------------------------
@@ -178,11 +180,6 @@ RUNNER="$TMP/agent-runner-$AGENT-$NAME.sh"
       EFF=${EFFORT:-medium}
       echo "'$EXE' exec -m '$MODEL' -c model_reasoning_effort='\"$EFF\"' $([ "$READ_ONLY" = 1 ] || echo '--dangerously-bypass-approvals-and-sandbox') -o '$OUT' - < '$BRIEF_ABS' > '$LOG' 2>&1"
       ;;
-    cursor)
-      # Workspace Trust is required even for the read-only plan lane; --trust grants no exec.
-      if [ "$READ_ONLY" = 1 ]; then MODE="--plan --trust"; else MODE="--force"; fi
-      echo "'$EXE' -p --output-format text --model '$MODEL' $MODE '$POINTER' > '$LOG' 2>&1 < /dev/null"
-      ;;
     codebuddy)
       # -y alone is not enough: its own help says HIGH/CRITICAL still prompt, and under -p
       # there is nobody to answer, so those operations are silently denied and the run looks
@@ -253,26 +250,21 @@ RUNNER="$TMP/agent-runner-$AGENT-$NAME.sh"
       echo "printf '%s' '$GROK_SID' > '$RUNS/$NAME.session-id'"
       echo "'$EXE' -m '$MODEL' --reasoning-effort '$EFF' --permission-mode '$PERM' -s '$GROK_SID' --prompt-file '$BRIEF_ABS' --output-format plain > '$OUT' 2> '$LOG' < /dev/null"
       ;;
-    agy)
-      # ACP, not print mode: `agy acp` is a stdio JSON-RPC server, and acp_client.py drives
-      # one turn of it -- session id, model switch, every tool call and the final message
-      # arrive as typed messages instead of being scraped. The session id is written to
-      # <run>.session-id the moment the session exists, so the relay reads a file.
-      # Model ids carry the effort level (or are orchestrators that take none), so --effort
-      # is not passed. stdout is the JSONL transcript (log growth = alive); .out is written
-      # by the client: the assistant text after the last tool call.
-      # Read-only lane: the agent runs WITHOUT --dangerously-skip-permissions, so it asks
-      # before edits and commands, and the client approves only read/search/think/fetch
-      # tool kinds. Shell commands are refused too -- a reviewer here reads, it cannot grep
-      # through a shell.
-      if [ "$READ_ONLY" = 1 ]; then SKIP=""; RO="--read-only"; else SKIP="--dangerously-skip-permissions"; RO=""; fi
-      echo "python3 '$SCRIPT_DIR/acp_client.py' --agent-cmd \"'$EXE' acp $SKIP\" --cwd '$WT' --brief '$BRIEF_ABS' --model '$MODEL' $RO --out '$OUT' --session-id-file '$RUNS/$NAME.session-id' > '$LOG' 2>&1 < /dev/null"
+    agy|cursor)
+      # ACP, not print mode. acp_client.py owns the per-CLI command, the skip-permissions
+      # flag, the model switch and the read-only policy (its LANES table). The session id
+      # is written to <run>.session-id the moment the session exists, so the relay reads a
+      # file. stdout is the JSONL transcript (log growth = alive); .out is the assistant
+      # text after the last tool call. --effort is ignored: both lanes carry it in the model id.
+      if [ "$READ_ONLY" = 1 ]; then RO="--read-only"; else RO=""; fi
+      EFF_ARG=""; [ -n "$EFFORT" ] && EFF_ARG="--effort '$EFFORT'"
+      echo "python3 '$SCRIPT_DIR/acp_client.py' --lane '$AGENT' --exe '$EXE' --cwd '$WT' --brief '$BRIEF_ABS' --model '$MODEL' $EFF_ARG $RO --out '$OUT' --session-id-file '$RUNS/$NAME.session-id' > '$LOG' 2>&1 < /dev/null"
       ;;
   esac
   echo "code=\$?"
   case "$AGENT" in
     codex) : ;;  # codex writes .out itself via -o
-    deepseek-harness|grok|agy)
+    deepseek-harness|grok|agy|cursor)
       # A dsh run with no assistant message still prints one empty line, and a one-byte
       # .out is not "missing" to anything reading it. Normalise it back to empty so the
       # monitor's MISSING signal keeps meaning what it says. grok shares the split-stream

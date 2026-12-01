@@ -19,42 +19,61 @@ Windows, macOS, and Linux.
 | agent | CLI | write lane | read-only lane | resume |
 |---|---|---|---|---|
 | `codex` | `codex exec` | `--dangerously-bypass-approvals-and-sandbox` | omit it — its own sandbox is read-only | `codex exec resume <sid>` |
-| `cursor` | `cursor-agent` | `--force` | `--plan --trust` | `--resume <chatId>`, chat found by worktree path |
+| `cursor` | `cursor-agent acp`, driven by `scripts/acp_client.py` | `mode=agent` — edits are not asked | `mode=ask` | `session/load`, id in `<run>.session-id` |
 | `codebuddy` | `codebuddy` | `-y --permission-mode bypassPermissions` | omit them | `--resume <sid>` |
 | `claude` | `claude` | `--dangerously-skip-permissions` | omit it | `-r <sid>` |
 | `omp` | `omp -p` | `--approval-mode yolo` | `--approval-mode always-ask` | `-r <session file>` |
 | `opencode` | `opencode run` | `--auto` | `--auto` **plus** a deny-only agent | `--session <sid>` |
 | `deepseek-harness` | `dsh --profile headless` | preset `danger-full-access` | preset `read-only` | none — one task per process |
-| `grok` | `grok --prompt-file` | `--permission-mode bypassPermissions` | `--permission-mode plan` | `-r <sid>`, minted at dispatch |
-| `agy` | `agy acp`, driven by `scripts/acp_client.py` | `--dangerously-skip-permissions` | no skip flag; the client approves only read / search / think / fetch | `session/load <sid>`, written at session start |
+| `grok` | Grok Build, `grok --prompt-file` | `--permission-mode bypassPermissions` | `--permission-mode plan` | `-r <sid>`, minted at dispatch |
+| `agy` | `agy acp`, driven by `scripts/acp_client.py` | `--dangerously-skip-permissions` | refused — the server edits without asking, so `--read-only` exits 2 | `session/load`, id in `<run>.session-id` |
 
 **No model id is hard-coded anywhere in this skill.** Pass `--model`, or set
 `AGENT_MODEL_<AGENT>` / `AGENT_MODEL`. Ids change; a stale default fails late and looks
 like a task problem rather than a config one. Hyphens in an agent name become underscores
 in its variables (`AGENT_MODEL_DEEPSEEK_HARNESS`), `AGENT_CLI_<AGENT>` retargets the
 executable, and `deepseek-harness` takes `<provider>/<model>` because dsh routes by
-provider. `grok` installs into `~/.grok/bin/` rather than a PATH directory, so a working
-install is routinely invisible to `command -v` — point `AGENT_CLI_GROK` at it. Its
-`--reasoning-effort` takes `xhigh`, `high`, `medium` or `low`, and the CLI **rejects**
+provider. `grok` is Grok Build. It installs into `~/.grok/bin/` rather than a PATH directory, so a
+working install is routinely invisible to `command -v` — point `AGENT_CLI_GROK` at it.
+Its native ACP entry is `grok agent stdio`, but a machine with no saved login cannot
+complete it: the auth method starts a device-code login, and `session/new` without one
+returns authentication required. The lane stays on `--prompt-file` until that smoke
+passes. Its `--reasoning-effort` takes `xhigh`, `high`, `medium` or `low`, and the CLI **rejects**
 anything else with exit 1 instead of silently falling back, so a typo fails at dispatch
 rather than downgrading the run; the lane defaults to `high`.
 
-**`agy` specifics.** Model ids carry the effort (`…-low`, `…-high`) or are orchestrator
-models that take none, so `--effort` is ignored on this lane; the client checks the id
-against the models the session offers and fails at dispatch on a typo. stdout is the JSONL
-transcript of `session/update` messages (log growth still means *alive*), and the client
-writes `.out` itself: the assistant text after the **last** tool call, so narration between
-tool calls is not mistaken for the deliverable. Measured on the read-only lane: when the
-client refuses an edit, the agent may end the turn **with no message at all** — `.out` is
-empty and the monitor reports `MISSING`. Brief a read-only `agy` reviewer to report, not
-to try writing.
+**ACP lanes (`cursor`, `agy`).** Both are driven by `scripts/acp_client.py`. Per-CLI
+startup args, the skip flag, the model switch and the read-only policy live in that
+file's `LANES` table. The session id is written to `<run>.session-id` when the session
+is created, and the relay calls `session/load`. stdout is the JSONL transcript (log
+growth means *alive*). `.out` is the assistant text after the **last** tool call.
+`--effort` is ignored on both: `agy` ids carry it (`…-low`, `…-high`) or are
+orchestrators that take none, and `cursor` carries it inside the id
+(`name[reasoning_effort=…]`). Pass an id `session/new` offers — `cursor` ids include
+the brackets — and the client fails at dispatch when the offered list does not contain it.
+
+`cursor`'s read-only lane sets config `mode=ask` before the prompt. Measured: a request
+to create a file was refused in the assistant text and the file did not appear; a
+request to read a file ran read and search tools and the reply was the file's first
+word. That is not the old `--plan` lane, which executed nothing. `mode=plan` was tried
+and is not what this lane uses: a write request produced a plan tool and an empty
+assistant message, which the sentinel reports as `MISSING`. A relay sets `mode=agent`
+again, so it leaves ask mode. Measured end to end: the relayed turn answered `LEMON`,
+a code word that existed only in the first brief, and the session id did not change.
+
+`agy` has no read-only lane that holds. Measured on 1.5.20: with and without
+`--dangerously-skip-permissions`, with `--sandbox`, and with the client cancelling every
+request, an edit completed without a single `session/request_permission`, and the file
+appeared. `mode=plan` kept the file out of the worktree and wrote an implementation plan
+under the CLI's own data directory instead. `--read-only` therefore exits 2 before
+starting the agent. Use `cursor` ask mode when the reviewer must be unable to edit.
 
 Four differences fail **silently** if you get them wrong:
 
 **How the brief reaches the agent.** `codex` takes it on stdin, so multi-line quoting
 never has to survive a shell. `grok` has `--prompt-file`, which reads it off disk directly.
-`agy` is not driven through a print mode at all: the lane speaks ACP (Agent Client
-Protocol, stdio JSON-RPC) to `agy acp`, and the brief's path goes in as the prompt of one
+`agy` and `cursor` are not driven through a print mode: the lane speaks ACP (Agent
+Client Protocol, stdio JSON-RPC), and the brief's path goes in as the prompt of one
 `session/prompt` turn.
 The others take argv — and passing a large brief as an argv element makes the CLI return
 immediately with a few-byte log and **exit code 0**, which a monitor reports as `DONE`. So
@@ -72,13 +91,13 @@ lane is launched with stdin closed for that reason; do not "simplify" it away.
 | agent | read-only lane blocks | still possible |
 |---|---|---|
 | `codex` | writes, at the OS sandbox | reading, running commands |
-| `cursor` | everything — planning mode, no execution | nothing |
+| `cursor` | writes — `mode=ask` refuses them in the reply | reading and searching |
 | `codebuddy`, `claude` | anything needing an approval nobody can give | pre-approved reads |
 | `omp` | `write`, `bash`, and `eval` alike — each refuses with *"requires approval but no interactive UI available"* | reads, greps, globs |
 | `opencode` | the mutating **tools**, removed and denied | **`bash`** — a shell redirect still writes |
 | `deepseek-harness` | writes, at the sandbox; approvals fail closed with no answerer | reading, running commands |
 | `grok` | the write tool **and** the shell fallback — measured: refused the tool, then tried a shell command to create the file anyway, and that was refused too; the file did not appear | reading, running read-only commands (`git log -1 --format=%s` returned the real subject) |
-| `agy` | every tool call whose ACP kind is not read / search / think / fetch — edits **and** shell commands, since a read-only command cannot be told from a writing one | reading files, searching |
+| `agy` | nothing this client can enforce — the server edits without asking, so `--read-only` exits 2 | — |
 
 Two of those are worth stating plainly, because the obvious guess is wrong in both:
 `omp -p` **writes files with no permission flag at all**, so omitting one does not make a
@@ -110,6 +129,21 @@ plus `dsh: <CODE>: <message>` — so its `.out` is the deliverable with no tail 
 A run that produced no answer still prints one blank line, so the dispatch normalises a
 whitespace-only `.out` back to empty; otherwise `result=MISSING` would silently become
 `result=1`.
+
+## Lanes that stay on print mode
+
+Native ACP was checked for every lane. A lane moved onto `acp_client.py` only when a
+fixed-word reply and a file write both succeeded.
+
+| lane | ACP entry | why it stays on print mode |
+|---|---|---|
+| `codex` | none — `codex acp` reprints the top-level help; the command list has no `acp` | `codex exec` |
+| `claude` | none — `claude acp` reprints the top-level help | `claude -p` |
+| `codebuddy` | `codebuddy --acp`. Stdio is the default transport; the help says that without `--acp`, ACP does not use stdio | `session/new` returns authentication required, and every advertised auth method waits for an interactive login that does not return |
+| `omp` | `omp acp` | `session/new`, `session/load` and `session/resume` succeed. The prompt against the configured model returned an upstream HTTP 404, and a second catalog model did not answer within several minutes. The model is `session/set_config_option`, config id `model` |
+| `opencode` | `opencode acp` | `session/load` succeeds. `session/prompt` returns provider authentication required, and `opencode run` says to reconnect the console login |
+| `deepseek-harness` | `dsh --profile acp` | `session/new` and `session/resume` succeed; `session/load` is method-not-found. The prompt fails because no API key is stored for the profile's default provider. The model is `session/set_config_option` id `model`, value a JSON array of provider and model. A permission request offers allow-once and reject-once and carries no tool kind |
+| `grok` | Grok Build, `grok agent stdio` | no saved login on this machine, so the smoke could not run — see the install note above |
 
 ## Preflight
 
@@ -303,7 +337,7 @@ When a read-only reviewer finishes and its findings *are* the follow-up work, re
 same session rather than briefing a fresh one — it already holds the whole branch in
 context. `scripts/relay.sh` (or `.ps1`) finds the previous session and continues it.
 
-Where that session lives differs, and only one of the six shapes is a log scrape:
+Where that session lives differs, and only one of these shapes is a log scrape:
 
 - **`codex`, `codebuddy`, `claude`** — the id is in the previous `.log`.
 - **`agy`** — the ACP client writes the session id to `<run>.session-id` the moment
@@ -323,16 +357,10 @@ Where that session lives differs, and only one of the six shapes is a log scrape
   miss the run entirely) and filtered to sessions created no earlier than the previous
   run's dispatch.
 
-- **`cursor`** — `cursor-agent --resume <chatId>` continues a chat in place. Its chats live
-  under `~/.cursor/chats/<md5 of the workspace path>/<chatId>/`, so the relay hashes the
-  worktree path, lists that one directory, and takes the newest chat created since the
-  previous run's dispatch. The worktree path is the key, so another worktree's chat cannot
-  be picked up. Verified so far: `--resume [chatId]` in `cursor-agent` 2026.10.22 help, and
-  the md5-of-path layout matched six live worktrees. An end-to-end relay (the resumed run
-  recalling a fact from the first brief) has **not** been measured yet — measure it before
-  leaning on it, and treat a resumed run that ignores the first brief as a failed relay.
-  Stopping a run mid-way and relaying a correction is the use case: a brief edited on disk
-  after dispatch is **not** seen by a running cursor agent, which read it once at start.
+- **`cursor`** — same file as `agy`. `session/load` continues the ACP session. Measured
+  end to end: the relayed turn answered a code word stated only in the first brief, and
+  the session id was unchanged. A brief edited on disk after dispatch is **not** seen by
+  a running agent, which read it once at start.
 
 `deepseek-harness` has no resume lane and says so rather than degrading — dsh's headless
 profile is one task per process by construction. Dispatch fresh and restate the context.
